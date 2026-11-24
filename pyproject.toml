@@ -1,0 +1,18 @@
+[project]
+name = "my-secretary"
+version = "0.1.0"
+description = "Portable cross-device Gemini 4 (agy CLI) + OpenGateway personal secretary baseline"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+python_files = ["test*.py"]
+python_functions = ["test*"]

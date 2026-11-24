@@ -1,0 +1,13 @@
+name = "workplace"
+timezone = "Asia/Seoul"
+domain_tags = ["work", "project"]
+policy_tier_ceiling = "T0_READONLY"
+network_mode = "tailscale_derp"
+quiet_hours = ["22:00", "07:30"]
+briefing_cron = "08:00"
+l1_provider = "opengateway"
+l1_model = "deepseek/deepseek-v4.1-flash-eco"
+l1_fast_model = "z-ai/glm-5.3-flash-ultrafast"
+l2_provider = "agy-cli"
+l2_model = "gemini-4-hydrogen-medium"
+schedule_sources = ["google_calendar:work", "ics:work_outlook_placeholder"]

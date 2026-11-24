@@ -1,0 +1,13 @@
+name = "school"
+timezone = "Asia/Seoul"
+domain_tags = ["school", "academic", "personal"]
+policy_tier_ceiling = "T0_READONLY"
+network_mode = "tailscale_derp"
+quiet_hours = ["23:00", "07:00"]
+briefing_cron = "07:30"
+l1_provider = "opengateway"
+l1_model = "deepseek/deepseek-v4.1-flash-eco"
+l1_fast_model = "z-ai/glm-5.3-flash-ultrafast"
+l2_provider = "agy-cli"
+l2_model = "gemini-4-hydrogen-medium"
+schedule_sources = ["google_calendar:primary", "google_tasks:default", "ics:school_lms_placeholder"]
