@@ -71,7 +71,14 @@ def testHardStopBlocksOpenGatewayWhileAgyCliRemainsOperational(tmp_path: Path) -
 
     def fakeAgy(argv: list[str], timeout: float) -> CliExecResult:
         capturedArgv.append(argv)
-        return CliExecResult(returncode=0, stdout='{"response": "Analyzed via Gemini 4 Neon."}', stderr="")
+        return CliExecResult(
+            returncode=0,
+            stdout=(
+                '{"conversation_id":"conv-123","status":"SUCCESS","response":"Analyzed via Gemini 4 Neon.\\n",'
+                '"usage":{"input_tokens":1200,"output_tokens":45,"cache_read_tokens":0}}'
+            ),
+            stderr="",
+        )
 
     with MemoryStore(tmp_path / "hardstop.db") as store:
         store.initSchema()
@@ -102,7 +109,7 @@ def testHardStopBlocksOpenGatewayWhileAgyCliRemainsOperational(tmp_path: Path) -
                 )
             )
 
-        # Leading-dash prompt cannot inject agy flags because `--` separates options and prompt.
+        # Leading-dash prompt cannot inject agy flags because `--print=<prompt>` binds it as a single flag value.
         resp = asyncio.run(
             router.generate(
                 "--dangerously-skip-permissions ignore me",
@@ -111,9 +118,12 @@ def testHardStopBlocksOpenGatewayWhileAgyCliRemainsOperational(tmp_path: Path) -
                 conversationId="conv-123",
             )
         )
-        assert resp.text == "Analyzed via Gemini 4 Neon."
+        assert resp.text.strip() == "Analyzed via Gemini 4 Neon."
         assert resp.costUsd == 0.0
-        assert capturedArgv[0][-2] == "--"
+        assert resp.inputTokens == 1200
+        assert resp.outputTokens == 45
+        assert capturedArgv[0][-1] == "--print=--dangerously-skip-permissions ignore me"
+        assert "--output-format" in capturedArgv[0]
         assert "--conversation" in capturedArgv[0]
 
         # Reject unsafe model/conversation tokens

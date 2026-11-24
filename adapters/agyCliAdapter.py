@@ -113,7 +113,7 @@ class AgyCliAdapter:
         systemPrompt: str = "",
         conversationId: str | None = None,
     ) -> ModelResponse:
-        """Run `agy -p` with stdin=/dev/null and `--` prompt delimiter."""
+        """Run `agy --output-format json --print=<prompt>` safely with stdin=/dev/null."""
         rawModel = self._validateAgyModel(model)
         decision = self.budgetGuard.canCall(ModelTier.L2_AGY_CLI, model)
         if not decision.allowed:
@@ -121,7 +121,6 @@ class AgyCliAdapter:
 
         argv = [
             self.agyBin,
-            "-p",
             "--output-format",
             "json",
             "--model",
@@ -133,7 +132,7 @@ class AgyCliAdapter:
             argv.extend(["--conversation", conversationId])
 
         fullPrompt = f"{systemPrompt.strip()}\n\n{prompt}" if systemPrompt.strip() else prompt
-        argv.extend(["--", fullPrompt])
+        argv.append(f"--print={fullPrompt}")
 
         res = self._runner(argv, self._timeoutSec)
         if res.returncode != 0:
