@@ -21,3 +21,7 @@ envrun just doctor
 ## Switching Environment Profiles
 
 Use `profiles/personal.toml` at home, or adapt/copy `profiles/schoolExample.toml` and `profiles/workplaceExample.toml` for school or workplace constraints without modifying core code.
+
+## Rollback & Recovery
+
+See [recoveryRunbook.md](file:///home/raybeak/workspace/mySecretary/recoveryRunbook.md) for emergency kill switches, VM-to-Laptop cutback (< 5 min), credential/budget incident containment, and `~/myOs` baseline restoration.
