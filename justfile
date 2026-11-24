@@ -18,6 +18,17 @@ validate-profiles:
 doctor:
     uv run --frozen python -m core.cli doctor
 
+oauth-bootstrap port="0":
+    uv run --frozen python -m core.cli oauth-bootstrap --port "{{port}}"
+
+redteam:
+    out="$(mktemp /tmp/mysec_redteam_XXXXXX.md)"; \
+    trap 'rm -f "$out"' EXIT; \
+    timeout 240 codex exec -C . --sandbox read-only -o "$out" - <<'PROMPT'
+    Perform an adversarial Red Team security and reliability audit on this repository. Report concrete findings by severity (CRITICAL/HIGH/MEDIUM/LOW) with file paths and line numbers.
+    PROMPT
+    cat "$out"
+
 check: test validate-profiles
     @if find . -maxdepth 3 \( -name ".env" -o -name "*token*.json" \) | grep -q .; then \
         echo "ERROR: plaintext secret or token file found on disk" >&2; \
