@@ -116,12 +116,16 @@ def testProactiveBriefingSoftThrottleDowngradesToL0AndSuppressesQuietHours(tmp_p
         assert quietRes.sent is False
         assert quietRes.reason == "quiet_hours"
 
-        # 2. Normal morning uses L1 LLM
+        # 2. Normal morning uses L1 LLM; duplicate tick same day is suppressed
         okRes = asyncio.run(scheduler.runBriefingTick("100000001", morningUtc))
         assert okRes.sent is True
         assert okRes.usedLlm is True
         assert okRes.text == "LLM Summary OK"
         assert len(llmCalls) == 1
+
+        dupRes = asyncio.run(scheduler.runBriefingTick("100000001", morningUtc))
+        assert dupRes.sent is False
+        assert dupRes.reason == "already_sent_today"
 
         # 3. Push monthly spend over $10.00 soft throttle -> auto L0 template (0 LLM calls)
         store.recordTokenUsage(
@@ -134,7 +138,7 @@ def testProactiveBriefingSoftThrottleDowngradesToL0AndSuppressesQuietHours(tmp_p
             costUsd=10.50,
             recordedAt=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
         )
-        throttledRes = asyncio.run(scheduler.runBriefingTick("100000001", morningUtc))
+        throttledRes = asyncio.run(scheduler.runBriefingTick("100000001", morningUtc, force=True))
         assert throttledRes.sent is True
         assert throttledRes.usedLlm is False
         assert "OVERLAP: Lab Meeting <-> Robotics Seminar" in throttledRes.text

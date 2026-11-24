@@ -1,4 +1,4 @@
-"""Unit tests for Unit 4 DeviceQueueService (offline queue, TTL expiry, heartbeat drain)."""
+"""Unit tests for Unit 4 DeviceQueueService: atomic claim, TTL expiry, and profile checks."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from ports.deviceSpokePort import SpokeCommandResult
 PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
 
 
-def testOfflineQueueDrainAndProfileEnforcement(tmp_path: Path) -> None:
+def testOfflineQueueAtomicClaimAndProfileEnforcement(tmp_path: Path) -> None:
     base = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
     sentMessages: list[str] = []
 
@@ -53,9 +53,9 @@ def testOfflineQueueDrainAndProfileEnforcement(tmp_path: Path) -> None:
         with pytest.raises(PermissionError, match="T0_READONLY"):
             schoolSvc.enqueue(
                 targetDevice="laptop",
-                toolName="runGatedCommand",
+                toolName="runFixedAction",
                 tier=PolicyTier.T2_ASK,
-                payload={"argv": ["git", "status"]},
+                payload={"action": "git_diff_stat"},
                 now=base,
             )
 
@@ -79,15 +79,29 @@ def testOfflineQueueDrainAndProfileEnforcement(tmp_path: Path) -> None:
             now=base,
         )
 
-        # Drain after 5 minutes -> first expired, second executes and notifies Telegram
+        # Atomic claim test: first drain claims RUNNING; concurrent second drain gets []
+        claimed = store.drainPendingJobs("laptop", now=base + timedelta(minutes=5))
+        assert [c.id for c in claimed] == [validJob.id]
+        assert claimed[0].status == "RUNNING"
+        assert store.drainPendingJobs("laptop", now=base + timedelta(minutes=5)) == []
+
+        # Enqueue a fresh job and run full heartbeat flow
+        job2 = svc.enqueue(
+            targetDevice="laptop",
+            toolName="getSystemHealth",
+            tier=PolicyTier.T0_READONLY,
+            payload={},
+            ttlSeconds=3600,
+            now=base,
+        )
         results = asyncio.run(
             svc.onDeviceHeartbeat("laptop", chatId="100000001", now=base + timedelta(minutes=5))
         )
         assert len(results) == 1
-        assert results[0].toolName == "getRepoStatus"
+        assert results[0].toolName == "getSystemHealth"
         assert results[0].status == "COMPLETED"
         assert len(sentMessages) == 1
-        assert f"#{validJob.id} getRepoStatus: COMPLETED" in sentMessages[0]
+        assert f"#{job2.id} getSystemHealth: COMPLETED" in sentMessages[0]
 
         # Second heartbeat with empty queue sends no spam notification
         empty = asyncio.run(

@@ -1,4 +1,4 @@
-"""Profile-aware proactive Dot scheduler respecting quiet_hours and BudgetGuard."""
+"""Profile-aware proactive Dot scheduler respecting quiet_hours, deduplication, and BudgetGuard."""
 
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ def isQuietHours(profile: EnvProfile, nowUtc: datetime) -> bool:
         return False
     if startT < endT:
         return startT <= localNow < endT
-    # Overnight window (e.g., 23:00 .. 07:00)
     return localNow >= startT or localNow < endT
 
 
@@ -97,7 +96,7 @@ def _formatDeterministicBriefing(
 
 
 class ProactiveScheduler:
-    """Generates budget-aware morning briefings and upcoming conflict warnings."""
+    """Generates budget-aware morning briefings with once-per-day deduplication."""
 
     def __init__(
         self,
@@ -153,8 +152,10 @@ class ProactiveScheduler:
             pass
         return l0Text, False
 
-    async def runBriefingTick(self, chatId: str, nowUtc: datetime) -> BriefingResult:
-        """Send morning briefing unless suppressed by profile.quietHours."""
+    async def runBriefingTick(
+        self, chatId: str, nowUtc: datetime, *, force: bool = False
+    ) -> BriefingResult:
+        """Send morning briefing once per local date unless suppressed by quiet_hours."""
         if isQuietHours(self.profile, nowUtc):
             return BriefingResult(
                 sent=False,
@@ -162,6 +163,23 @@ class ProactiveScheduler:
                 usedLlm=False,
                 text="",
             )
+
+        ref = nowUtc if nowUtc.tzinfo else nowUtc.replace(tzinfo=timezone.utc)
+        localDateStr = ref.astimezone(ZoneInfo(self.profile.timezone)).date().isoformat()
+        if not force:
+            claimed = self.memoryStore.tryClaimBriefingSlot(
+                runDate=localDateStr,
+                profileName=self.profile.name,
+                kind="morning_briefing",
+                now=ref,
+            )
+            if not claimed:
+                return BriefingResult(
+                    sent=False,
+                    reason="already_sent_today",
+                    usedLlm=False,
+                    text="",
+                )
 
         text, usedLlm = await self.buildMorningBriefing(nowUtc)
         await self.chatPort.sendMessage(OutgoingMessage(chatId=chatId, text=text))

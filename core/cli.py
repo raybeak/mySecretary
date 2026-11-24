@@ -143,11 +143,32 @@ def _cmdAddTask(title: str, notes: str) -> int:
     return 0
 
 
-def _cmdRunSpoke(profilesDir: Path, profileName: str, port: int, allowLoopback: bool) -> int:
+def _cmdRunSpoke(
+    profilesDir: Path,
+    profileName: str,
+    port: int,
+    allowLoopback: bool,
+    enableTelegramT2: bool = False,
+) -> int:
     profile = loadProfileByName(profilesDir, profileName)
     host = "127.0.0.1" if allowLoopback else resolveTailscaleBindIp()
     token = os.environ.get("SPOKE_AUTH_TOKEN", "").strip() or secrets.token_urlsafe(32)
-    engine = SpokePolicyEngine(profile=profile, allowedRoots=(Path.cwd(),))
+    approvalHandler = None
+    if enableTelegramT2:
+        cfg = loadSecretConfigFromEnv()
+        if not cfg.telegramBotToken or not cfg.allowedTelegramUserId:
+            raise RuntimeError("Telegram T2 approval requires TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_ID")
+        tg = TelegramAdapter(
+            botToken=cfg.telegramBotToken,
+            allowedUserId=cfg.allowedTelegramUserId,
+        )
+        approvalHandler = tg.createApprovalHandler(chatId=cfg.allowedTelegramUserId)
+
+    engine = SpokePolicyEngine(
+        profile=profile,
+        allowedRoots=(Path.cwd(),),
+        approvalHandler=approvalHandler,
+    )
     spoke = TailscaleMcpSpoke(policyEngine=engine, authToken=token)
     server = createSpokeHttpServer(
         host=host,
@@ -182,6 +203,7 @@ def _cmdRunBot(profilesDir: Path, profileName: str, dbPath: Path) -> int:
         chat = TelegramAdapter(
             botToken=cfg.telegramBotToken,
             allowedUserId=cfg.allowedTelegramUserId,
+            memoryStore=store,
         )
         handler = SecretaryBotHandler(
             chatPort=chat,
@@ -233,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     spokeParser.add_argument("--profile", default="personal")
     spokeParser.add_argument("--port", type=int, default=8765)
     spokeParser.add_argument("--allow-loopback-test", action="store_true")
+    spokeParser.add_argument("--enable-telegram-t2", action="store_true")
 
     botParser = sub.add_parser("run-bot", help="Run @kiloybot Telegram Long-Polling Hub")
     botParser.add_argument("--dir", type=Path, default=Path("profiles"))
@@ -257,7 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "add-task":
         return _cmdAddTask(args.title, args.notes)
     if args.command == "run-spoke":
-        return _cmdRunSpoke(args.dir, args.profile, args.port, args.allow_loopback_test)
+        return _cmdRunSpoke(
+            args.dir, args.profile, args.port, args.allow_loopback_test, args.enable_telegram_t2
+        )
     if args.command == "run-bot":
         return _cmdRunBot(args.dir, args.profile, args.db)
     return 2

@@ -1,4 +1,4 @@
-"""Unit tests for Unit 2 Telegram ChatPort: allowlist, redaction, L0, and approvals."""
+"""Unit tests for Unit 2 Telegram ChatPort: allowlist, bound approvals, redaction, idempotency."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from adapters.openGatewayAdapter import BudgetBlockedError
 from adapters.telegramAdapter import (
@@ -23,13 +25,15 @@ from ports.modelPort import ModelResponse
 from ports.schedulePort import ScheduleEvent, TaskItem
 
 
-def testRedactSecretsScrubsAllTokenShapes() -> None:
+def testRedactSecretsScrubsPatternsAndRuntimeEnvLiterals(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "custom-arbitrary-runtime-secret-xyz")
     raw = (
         "google=AIzaSyDummyKey123456789012345 "
         "ogw=sk-abcdef12345678901234 "
         "bot=111222333:AAFakeBotTokenExample123456789012 "
         "auth=Bearer supersecrettoken12345 "
-        "refresh_token=1//0gFakeRefreshToken"
+        "refresh_token=1//0gFakeRefreshToken "
+        "env=custom-arbitrary-runtime-secret-xyz"
     )
     scrubbed = redactSecrets(raw)
     assert "AIzaSy" not in scrubbed
@@ -37,58 +41,126 @@ def testRedactSecretsScrubsAllTokenShapes() -> None:
     assert "111222333:AAFake" not in scrubbed
     assert "supersecrettoken12345" not in scrubbed
     assert "1//0gFakeRefreshToken" not in scrubbed
+    assert "custom-arbitrary-runtime-secret-xyz" not in scrubbed
 
 
-def testUnauthorizedUserDroppedSilentlyAndForgedCallbackIgnored(tmp_path: Path) -> None:
+def testUnauthorizedUserForgedCallbackAndDuplicateUpdateDropped(tmp_path: Path) -> None:
     sentPayloads: list[dict[str, Any]] = []
 
     def fakePost(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         sentPayloads.append(payload)
         return {"ok": True}
 
-    adapter = TelegramAdapter(
-        botToken="123456:FakeBotTokenForTestsOnly1234567890",
-        allowedUserId="100000001",
-        apiPost=fakePost,
-    )
-    adapter.approvals.register("req-1")
-
-    seen: list[str] = []
-
-    async def onMsg(msg: Any) -> None:
-        seen.append(msg.text)
-
-    # Unauthorized message dropped silently
-    accepted = asyncio.run(
-        adapter.processUpdate(
-            {"message": {"from": {"id": 999999999}, "chat": {"id": 999999999}, "text": "/today"}},
-            onMsg,
+    with MemoryStore(tmp_path / "tg.db") as store:
+        store.initSchema()
+        adapter = TelegramAdapter(
+            botToken="111222333:FakeBotTokenForTestsOnly1234567890",
+            allowedUserId="100000001",
+            memoryStore=store,
+            apiPost=fakePost,
         )
-    )
-    assert accepted is False
-    assert seen == []
-    assert sentPayloads == []
-
-    # Forged callback_query from unauthorized user must NOT resolve approval
-    cbAccepted = asyncio.run(
-        adapter.processUpdate(
-            {"callback_query": {"id": "cb1", "from": {"id": 999999999}, "data": "approve:req-1"}},
-            onMsg,
+        adapter.approvals.register(
+            "req-1",
+            requesterUserId="100000001",
+            chatId="100000001",
+            toolName="runFixedAction",
+            args={"action": "git_diff_stat"},
         )
-    )
-    assert cbAccepted is False
-    assert adapter.approvals.waitForDecision("req-1", timeoutSec=0.05) is False
+
+        seen: list[str] = []
+
+        async def onMsg(msg: Any) -> None:
+            seen.append(msg.text)
+
+        # Unauthorized message dropped silently
+        accepted = asyncio.run(
+            adapter.processUpdate(
+                {"update_id": 10, "message": {"from": {"id": 999999999}, "chat": {"id": 999999999}, "text": "/today"}},
+                onMsg,
+            )
+        )
+        assert accepted is False
+        assert seen == []
+        assert sentPayloads == []
+
+        # Forged callback_query from unauthorized user must NOT resolve approval
+        cbAccepted = asyncio.run(
+            adapter.processUpdate(
+                {"update_id": 11, "callback_query": {"id": "cb1", "from": {"id": 999999999}, "data": "approve:req-1"}},
+                onMsg,
+            )
+        )
+        assert cbAccepted is False
+        assert adapter.approvals.waitForDecision("req-1", timeoutSec=0.02) is False
+
+        # Duplicate update_id replay ignored
+        okFirst = asyncio.run(
+            adapter.processUpdate(
+                {"update_id": 12, "message": {"from": {"id": 100000001}, "chat": {"id": 100000001}, "text": "/tasks"}},
+                onMsg,
+            )
+        )
+        okReplay = asyncio.run(
+            adapter.processUpdate(
+                {"update_id": 12, "message": {"from": {"id": 100000001}, "chat": {"id": 100000001}, "text": "/tasks"}},
+                onMsg,
+            )
+        )
+        assert okFirst is True
+        assert okReplay is False
+        assert seen == ["/tasks"]
 
 
-def testApprovalRegistryFailClosedTimeoutAndAuthorizedApprove() -> None:
+def testBoundApprovalRegistryRejectsInvalidActionAndArgsMismatch() -> None:
     reg = ApprovalRegistry()
-    reg.register("t2-fail")
-    assert reg.waitForDecision("t2-fail", timeoutSec=0.02) is False
 
-    reg.register("t2-ok")
-    t = threading.Thread(target=lambda: reg.resolve("t2-ok", True), daemon=True)
+    # Invalid action ignored; single-use verified
+    reg.register(
+        "t2-bind",
+        requesterUserId="100000001",
+        chatId="100000001",
+        toolName="runFixedAction",
+        args={"action": "git_diff_stat"},
+    )
+    assert reg.resolve("t2-bind", "maybe", actorUserId="100000001", actorChatId="100000001") is False
+    assert reg.resolve("t2-bind", "approve", actorUserId="100000001", actorChatId="100000001") is True
+    # Replay resolve rejected
+    assert reg.resolve("t2-bind", "approve", actorUserId="100000001", actorChatId="100000001") is False
+    # Mismatched expectedArgs rejected!
+    assert (
+        reg.waitForDecision(
+            "t2-bind",
+            expectedToolName="runFixedAction",
+            expectedArgs={"action": "just_check"},
+            expectedUserId="100000001",
+            timeoutSec=0.05,
+        )
+        is False
+    )
+
+    # Matching binding succeeds
+    reg.register(
+        "t2-ok",
+        requesterUserId="100000001",
+        chatId="100000001",
+        toolName="runFixedAction",
+        args={"action": "git_diff_stat"},
+    )
+    t = threading.Thread(
+        target=lambda: reg.resolve("t2-ok", "approve", actorUserId="100000001", actorChatId="100000001"),
+        daemon=True,
+    )
     t.start()
-    assert reg.waitForDecision("t2-ok", timeoutSec=1.0) is True
+    assert (
+        reg.waitForDecision(
+            "t2-ok",
+            expectedToolName="runFixedAction",
+            expectedArgs={"action": "git_diff_stat"},
+            expectedUserId="100000001",
+            timeoutSec=1.0,
+        )
+        is True
+    )
 
 
 def testL0CommandsNeverInvokeModelAndBudgetBlockedDegradesGracefully(tmp_path: Path) -> None:
@@ -160,10 +232,8 @@ def testL0CommandsNeverInvokeModelAndBudgetBlockedDegradesGracefully(tmp_path: P
         assert "Sync calendar" in sentTexts[0]
         assert "Budget status:" in sentTexts[1]
 
-        # Free text when budget blocked falls back cleanly to L0/deep guidance
         asyncio.run(handler.handleMessage(IncomingMessage(userId="100000001", chatId="100000001", text="Plan my week")))
-        assert "Budget limit reached" in sentTexts[2]
+        assert "Budget limit reached." in sentTexts[2]
 
-        # /deep uses L2_AGY_CLI
         asyncio.run(handler.handleMessage(IncomingMessage(userId="100000001", chatId="100000001", text="/deep review repo")))
         assert sentTexts[3] == "Deep reply"

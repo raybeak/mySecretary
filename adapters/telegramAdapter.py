@@ -1,18 +1,26 @@
-"""Allowlisted Telegram ChatPort (@kiloybot) with secret redaction and T2 approval."""
+"""Allowlisted Telegram ChatPort (@kiloybot) with bound T2 approvals and resilient polling."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
 import json
 import logging
+import os
 import re
+import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
+from adapters.agyCliAdapter import AgyCliError
 from adapters.openGatewayAdapter import BudgetBlockedError
 from core.budgetGuard import BudgetGuard
 from core.memoryStore import MemoryStore
@@ -43,13 +51,150 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"refresh_token[=:\s]+[^\s&\"']+", re.IGNORECASE), "refresh_token=[REDACTED]"),
 )
 
+_RUNTIME_SECRET_ENV_KEYS = (
+    "OPENGATEWAY_API_KEY",
+    "EXAONE_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "GOOGLE_OAUTH_DESKTOP_AI_ID_PASSWRD",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GOOGLE_OAUTH_REFRESH_TOKEN",
+    "GEMINI_API_KEY",
+    "SPOKE_AUTH_TOKEN",
+)
 
-def redactSecrets(text: str) -> str:
-    """Scrub credential patterns before emitting any message over non-E2EE Telegram."""
+
+def collectRuntimeSecrets() -> tuple[str, ...]:
+    """Collect active secret values (>= 8 chars) from environment for literal scrubbing."""
+    vals: list[str] = []
+    for key in _RUNTIME_SECRET_ENV_KEYS:
+        val = os.environ.get(key, "").strip()
+        if len(val) >= 8:
+            vals.append(val)
+    return tuple(vals)
+
+
+def redactSecrets(text: str, *, extraSecrets: Iterable[str] = ()) -> str:
+    """Scrub known credential patterns and active runtime secret strings."""
     scrubbed = text
+    for secret in (*collectRuntimeSecrets(), *extraSecrets):
+        if secret and len(secret) >= 8 and secret in scrubbed:
+            scrubbed = scrubbed.replace(secret, "[REDACTED_SECRET]")
     for pattern, replacement in _SECRET_PATTERNS:
         scrubbed = pattern.sub(replacement, scrubbed)
     return scrubbed
+
+
+def computeArgsDigest(toolName: str, args: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 digest binding an approval to exact toolName + arguments."""
+    canonical = json.dumps({"tool": toolName, "args": args}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class ApprovalRequest:
+    """One-time T2 approval record bound to requester, chat, tool, and argsDigest."""
+
+    approvalId: str
+    requesterUserId: str
+    chatId: str
+    toolName: str
+    argsDigest: str
+    expiresAtMono: float
+    event: threading.Event
+    approved: bool | None = None
+
+
+class ApprovalRegistry:
+    """Thread-safe fail-closed registry with strict binding and single-use consumption."""
+
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock or time.monotonic
+        self._pending: dict[str, ApprovalRequest] = {}
+
+    def register(
+        self,
+        approvalId: str,
+        *,
+        requesterUserId: str = "",
+        chatId: str = "",
+        toolName: str = "",
+        args: dict[str, Any] | None = None,
+        ttlSec: float = 120.0,
+    ) -> ApprovalRequest:
+        """Register a bound one-time approval request."""
+        digest = computeArgsDigest(toolName, args or {})
+        req = ApprovalRequest(
+            approvalId=approvalId,
+            requesterUserId=requesterUserId,
+            chatId=chatId,
+            toolName=toolName,
+            argsDigest=digest,
+            expiresAtMono=self._clock() + ttlSec,
+            event=threading.Event(),
+        )
+        with self._lock:
+            self._pending[approvalId] = req
+        return req
+
+    def resolve(
+        self,
+        approvalId: str,
+        action: str,
+        *,
+        actorUserId: str = "",
+        actorChatId: str = "",
+    ) -> bool:
+        """Resolve an active approval iff action is approve/deny, unexpired, and owner matches."""
+        act = action.strip().lower()
+        if act not in {"approve", "deny"}:
+            return False
+
+        now = self._clock()
+        with self._lock:
+            req = self._pending.get(approvalId)
+            if req is None or req.approved is not None:
+                return False
+            if now > req.expiresAtMono:
+                self._pending.pop(approvalId, None)
+                return False
+            if req.requesterUserId and not hmac.compare_digest(actorUserId, req.requesterUserId):
+                return False
+            if req.chatId and actorChatId and not hmac.compare_digest(actorChatId, req.chatId):
+                return False
+            req.approved = act == "approve"
+            req.event.set()
+            return True
+
+    def waitForDecision(
+        self,
+        approvalId: str,
+        *,
+        expectedToolName: str = "",
+        expectedArgs: dict[str, Any] | None = None,
+        expectedUserId: str = "",
+        timeoutSec: float = 60.0,
+    ) -> bool:
+        """Block until resolved or timeout; atomically consumes decision and verifies binding."""
+        with self._lock:
+            req = self._pending.get(approvalId)
+        if req is None:
+            return False
+
+        signaled = req.event.wait(timeout=timeoutSec)
+        with self._lock:
+            consumed = self._pending.pop(approvalId, None)
+        if not signaled or consumed is None or consumed.approved is not True:
+            return False
+        if self._clock() > consumed.expiresAtMono:
+            return False
+        if expectedUserId and consumed.requesterUserId != expectedUserId:
+            return False
+        if expectedToolName:
+            expectedDigest = computeArgsDigest(expectedToolName, expectedArgs or {})
+            if not hmac.compare_digest(consumed.argsDigest, expectedDigest):
+                return False
+        return True
 
 
 def _defaultTelegramPost(url: str, payload: dict[str, Any], timeoutSec: float) -> dict[str, Any]:
@@ -64,46 +209,7 @@ def _defaultTelegramPost(url: str, payload: dict[str, Any], timeoutSec: float) -
         with urllib.request.urlopen(req, timeout=timeoutSec) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:200]
-        raise RuntimeError(f"Telegram API HTTP {exc.code}: {redactSecrets(detail)}") from exc
-
-
-class ApprovalRegistry:
-    """Thread-safe fail-closed registry for T2 1-Tap inline keyboard approvals."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._pending: dict[str, threading.Event] = {}
-        self._decisions: dict[str, bool] = {}
-
-    def register(self, approvalId: str) -> threading.Event:
-        """Create a pending approval slot."""
-        ev = threading.Event()
-        with self._lock:
-            self._pending[approvalId] = ev
-        return ev
-
-    def resolve(self, approvalId: str, approved: bool) -> bool:
-        """Resolve an active approvalId; returns False if unknown or already expired."""
-        with self._lock:
-            ev = self._pending.get(approvalId)
-            if ev is None:
-                return False
-            self._decisions[approvalId] = bool(approved)
-            ev.set()
-            return True
-
-    def waitForDecision(self, approvalId: str, *, timeoutSec: float = 60.0) -> bool:
-        """Block until resolved or timeout; fails closed (False) on timeout."""
-        with self._lock:
-            ev = self._pending.get(approvalId)
-        if ev is None:
-            return False
-        signaled = ev.wait(timeout=timeoutSec)
-        with self._lock:
-            self._pending.pop(approvalId, None)
-            decision = self._decisions.pop(approvalId, False)
-        return bool(signaled and decision)
+        raise RuntimeError(f"Telegram API HTTP {exc.code}") from exc
 
 
 class TelegramAdapter(ChatPort):
@@ -114,6 +220,7 @@ class TelegramAdapter(ChatPort):
         *,
         botToken: str,
         allowedUserId: str,
+        memoryStore: MemoryStore | None = None,
         apiPost: TelegramApiPostFn | None = None,
         approvalRegistry: ApprovalRegistry | None = None,
         timeoutSec: float = 35.0,
@@ -124,11 +231,20 @@ class TelegramAdapter(ChatPort):
             raise ValueError("ALLOWED_TELEGRAM_USER_ID must be a numeric user ID")
         self._botToken = botToken.strip()
         self.allowedUserId = allowedUserId.strip()
+        self.memoryStore = memoryStore
         self._apiPost = apiPost or _defaultTelegramPost
         self.approvals = approvalRegistry or ApprovalRegistry()
         self._timeoutSec = timeoutSec
-        self._offset = 0
+        self._offset = self._loadInitialOffset()
         self._stopEvent = threading.Event()
+
+    def _loadInitialOffset(self) -> int:
+        if self.memoryStore is None:
+            return 0
+        raw = self.memoryStore.getBotState("telegram_offset")
+        if raw and raw.isdigit():
+            return int(raw)
+        return 0
 
     def isAuthorizedUser(self, userId: str | int | None) -> bool:
         """Constant-time allowlist check matching ALLOWED_TELEGRAM_USER_ID."""
@@ -149,7 +265,7 @@ class TelegramAdapter(ChatPort):
 
         payload: dict[str, Any] = {
             "chat_id": message.chatId,
-            "text": redactSecrets(message.text),
+            "text": redactSecrets(message.text, extraSecrets=(self._botToken,)),
         }
         if message.approvalId:
             actions = message.actions or ("Approve", "Deny")
@@ -164,26 +280,87 @@ class TelegramAdapter(ChatPort):
 
         self._apiPost(self._endpoint("sendMessage"), payload, 15.0)
 
+    def createApprovalHandler(
+        self, *, chatId: str, timeoutSec: float = 60.0
+    ) -> Callable[[str, dict[str, Any]], bool]:
+        """Build a bound T2 approval callback for SpokePolicyEngine."""
+
+        def _requestApproval(toolName: str, args: dict[str, Any]) -> bool:
+            approvalId = secrets.token_urlsafe(12)
+            self.approvals.register(
+                approvalId,
+                requesterUserId=self.allowedUserId,
+                chatId=chatId,
+                toolName=toolName,
+                args=args,
+                ttlSec=timeoutSec,
+            )
+            prompt = f"T2 Approval Required\nTool: {toolName}\nArgs: {json.dumps(args, sort_keys=True)}"
+            self._apiPost(
+                self._endpoint("sendMessage"),
+                {
+                    "chat_id": chatId,
+                    "text": redactSecrets(prompt, extraSecrets=(self._botToken,)),
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [
+                                {"text": "Approve", "callback_data": f"approve:{approvalId}"},
+                                {"text": "Deny", "callback_data": f"deny:{approvalId}"},
+                            ]
+                        ]
+                    },
+                },
+                15.0,
+            )
+            return self.approvals.waitForDecision(
+                approvalId,
+                expectedToolName=toolName,
+                expectedArgs=args,
+                expectedUserId=self.allowedUserId,
+                timeoutSec=timeoutSec,
+            )
+
+        return _requestApproval
+
     async def processUpdate(
         self,
         update: dict[str, Any],
         onMessage: Callable[[IncomingMessage], Awaitable[None]],
     ) -> bool:
-        """Process one Telegram Update; drops unauthorized users silently."""
+        """Process one Telegram Update idempotently; drops unauthorized users silently."""
+        updId = update.get("update_id")
+        if isinstance(updId, int) and self.memoryStore is not None:
+            if not self.memoryStore.tryClaimUpdateId(updId):
+                return False
+
         if "callback_query" in update:
             cb = update["callback_query"] or {}
             fromUser = cb.get("from") or {}
             uid = fromUser.get("id")
+            cbChatId = ((cb.get("message") or {}).get("chat") or {}).get("id")
             if not self.isAuthorizedUser(uid):
                 logger.warning("Dropped unauthorized Telegram callback_query")
                 return False
+            if cbChatId is not None and not self.isAuthorizedUser(cbChatId):
+                logger.warning("Dropped Telegram callback_query from unauthorized chat")
+                return False
+
             data = str(cb.get("data", ""))
             if ":" in data:
                 action, approvalId = data.split(":", 1)
-                self.approvals.resolve(approvalId, action.lower() == "approve")
+                self.approvals.resolve(
+                    approvalId,
+                    action,
+                    actorUserId=str(uid),
+                    actorChatId=str(cbChatId) if cbChatId is not None else "",
+                )
             cbId = cb.get("id")
             if cbId:
-                self._apiPost(self._endpoint("answerCallbackQuery"), {"callback_query_id": cbId}, 10.0)
+                self._apiPost(
+                    self._endpoint("answerCallbackQuery"),
+                    {"callback_query_id": cbId},
+                    10.0,
+                )
             return True
 
         msg = update.get("message")
@@ -222,18 +399,36 @@ class TelegramAdapter(ChatPort):
         self,
         onMessage: Callable[[IncomingMessage], Awaitable[None]],
     ) -> None:
-        """Poll Telegram getUpdates via outbound HTTPS until stop() is called."""
+        """Poll Telegram getUpdates resiliently with bounded backoff and offset persistence."""
+        backoffSec = 1.0
         while not self._stopEvent.is_set():
-            resp = self._apiPost(
-                self._endpoint("getUpdates"),
-                {"offset": self._offset, "timeout": 25},
-                self._timeoutSec,
-            )
+            try:
+                resp = self._apiPost(
+                    self._endpoint("getUpdates"),
+                    {"offset": self._offset, "timeout": 25},
+                    self._timeoutSec,
+                )
+                backoffSec = 1.0
+            except Exception as exc:
+                logger.warning("Telegram polling error: %s", redactSecrets(str(exc), extraSecrets=(self._botToken,)))
+                await asyncio.sleep(backoffSec)
+                backoffSec = min(backoffSec * 2.0, 30.0)
+                continue
+
             for upd in resp.get("result", []):
                 updId = int(upd.get("update_id", 0))
+                try:
+                    await self.processUpdate(upd, onMessage)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed handling update %s: %s",
+                        updId,
+                        redactSecrets(str(exc), extraSecrets=(self._botToken,)),
+                    )
                 if updId >= self._offset:
                     self._offset = updId + 1
-                await self.processUpdate(upd, onMessage)
+                    if self.memoryStore is not None:
+                        self.memoryStore.setBotState("telegram_offset", str(self._offset))
 
 
 class SecretaryBotHandler:
@@ -376,18 +571,22 @@ class SecretaryBotHandler:
                     OutgoingMessage(chatId=incoming.chatId, text="Usage: /deep <prompt>")
                 )
                 return
-            resp = await self.modelPort.generate(
-                deepPrompt,
-                tier=ModelTier.L2_AGY_CLI,
-                model=f"agy-cli/{self.profile.l2Model}",
-            )
-            self.memoryStore.addEpisode(
-                device="hub",
-                domainTag=domain,
-                role="assistant",
-                content=resp.text,
-            )
-            await self.chatPort.sendMessage(OutgoingMessage(chatId=incoming.chatId, text=resp.text))
+            try:
+                resp = await self.modelPort.generate(
+                    deepPrompt,
+                    tier=ModelTier.L2_AGY_CLI,
+                    model=f"agy-cli/{self.profile.l2Model}",
+                )
+                self.memoryStore.addEpisode(
+                    device="hub",
+                    domainTag=domain,
+                    role="assistant",
+                    content=resp.text,
+                )
+                replyDeep = resp.text
+            except AgyCliError:
+                replyDeep = "agy CLI execution failed; check host logs."
+            await self.chatPort.sendMessage(OutgoingMessage(chatId=incoming.chatId, text=replyDeep))
             return
 
         try:
@@ -404,7 +603,7 @@ class SecretaryBotHandler:
                 content=resp.text,
             )
             replyText = resp.text
-        except BudgetBlockedError as exc:
-            replyText = f"Budget limit reached ({exc}). Use L0 commands (/today, /tasks, /add, /done, /budget) or /deep."
+        except BudgetBlockedError:
+            replyText = "Budget limit reached. Use L0 commands (/today, /tasks, /add, /done, /budget) or /deep."
 
         await self.chatPort.sendMessage(OutgoingMessage(chatId=incoming.chatId, text=replyText))

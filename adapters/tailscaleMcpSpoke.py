@@ -1,12 +1,14 @@
-"""Tailscale-only lightweight Streamable HTTP MCP Spoke (<45 MiB RSS target)."""
+"""Tailscale-only lightweight Streamable HTTP MCP Spoke with O_NOFOLLOW & fixed T2 actions."""
 
 from __future__ import annotations
 
 import hmac
 import http.server
 import json
+import logging
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,13 +17,15 @@ from adapters.spokePolicy import (
     TOOL_TIERS,
     SpokePolicyEngine,
     SpokePolicyError,
+    buildFixedT2Argv,
     confineToRoots,
     isSensitivePath,
     validateBindAddress,
 )
 from adapters.telegramAdapter import redactSecrets
 
-MAX_REQUEST_BYTES = 64 * 1024  # 64 KiB cap to prevent OOM DoS
+logger = logging.getLogger(__name__)
+MAX_REQUEST_BYTES = 64 * 1024
 
 
 def resolveTailscaleBindIp() -> str:
@@ -37,6 +41,27 @@ def resolveTailscaleBindIp() -> str:
     )
     ip = proc.stdout.strip().splitlines()[0].strip()
     return validateBindAddress(ip, allowLoopbackForTest=False)
+
+
+def _safeReadWorkspaceFile(fpath: Path, *, maxBytes: int = 256 * 1024) -> str | None:
+    """Read a regular non-symlink file safely using O_NOFOLLOW + fstat."""
+    if fpath.is_symlink() or isSensitivePath(str(fpath)):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(fpath, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > maxBytes:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as fh:
+            fd = -1  # Ownership transferred to fdopen
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class TailscaleMcpSpoke:
@@ -101,7 +126,7 @@ class TailscaleMcpSpoke:
                 shell=False,
             )
             if proc.returncode != 0:
-                return {"available": False, "error": "swaymsg failed"}
+                return {"available": False}
             ws = json.loads(proc.stdout)
             focused = [w.get("name") for w in ws if w.get("focused")]
             return {"available": True, "focused": focused, "count": len(ws)}
@@ -136,22 +161,18 @@ class TailscaleMcpSpoke:
             matches: list[dict[str, Any]] = []
             maxMatches = min(int(args.get("limit", 20)), 50)
             qLower = query.lower()
-            for dirpath, dirnames, filenames in os.walk(root):
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
                 dirnames[:] = [
                     d
                     for d in dirnames
                     if d not in {".git", ".venv", "__pycache__", "node_modules"}
+                    and not Path(dirpath, d).is_symlink()
                     and not isSensitivePath(os.path.join(dirpath, d))
                 ]
                 for fname in filenames:
                     fpath = Path(dirpath) / fname
-                    if isSensitivePath(str(fpath)):
-                        continue
-                    try:
-                        if fpath.stat().st_size > 256 * 1024:
-                            continue
-                        content = fpath.read_text(encoding="utf-8", errors="ignore")
-                    except OSError:
+                    content = _safeReadWorkspaceFile(fpath)
+                    if content is None:
                         continue
                     for idx, line in enumerate(content.splitlines(), start=1):
                         if qLower in line.lower():
@@ -170,7 +191,7 @@ class TailscaleMcpSpoke:
             title = str(args.get("title", "mySecretary"))[:120]
             body = redactSecrets(str(args.get("body", ""))[:400])
             if not shutil.which("notify-send"):
-                return {"sent": False, "reason": "notify-send missing"}
+                return {"sent": False}
             proc = subprocess.run(
                 ["notify-send", "--", title, body],
                 stdin=subprocess.DEVNULL,
@@ -194,12 +215,9 @@ class TailscaleMcpSpoke:
                 return {"clipboard": redactSecrets(proc.stdout[:1000])}
             return {"clipboard": "", "available": False}
 
-        if toolName == "runGatedCommand":
-            argv = list(args["argv"])
-            cwd = confineToRoots(
-                str(args.get("cwd") or self.policy.allowedRoots[0]),
-                self.policy.allowedRoots,
-            )
+        if toolName == "runFixedAction":
+            action = str(args.get("action", "")).strip()
+            argv, cwd = buildFixedT2Argv(action, args, self.policy.allowedRoots)
             proc = subprocess.run(
                 argv,
                 cwd=str(cwd),
@@ -210,15 +228,16 @@ class TailscaleMcpSpoke:
                 shell=False,
             )
             return {
+                "action": action,
                 "returncode": proc.returncode,
                 "stdout": redactSecrets(proc.stdout[:4000]),
                 "stderr": redactSecrets(proc.stderr[:1000]),
             }
 
-        raise SpokePolicyError(f"Unhandled tool {toolName}")
+        raise SpokePolicyError("Unhandled tool")
 
     def handleRpcPayload(self, req: dict[str, Any]) -> dict[str, Any]:
-        """Handle a parsed JSON-RPC 2.0 request."""
+        """Handle a parsed JSON-RPC 2.0 request without leaking raw exception strings."""
         reqId = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
@@ -239,22 +258,24 @@ class TailscaleMcpSpoke:
                 result = self.callTool(toolName, args)
                 return {"jsonrpc": "2.0", "id": reqId, "result": result}
             except SpokePolicyError as exc:
+                logger.warning("Spoke policy denied %s: %s", toolName, redactSecrets(str(exc)))
                 return {
                     "jsonrpc": "2.0",
                     "id": reqId,
-                    "error": {"code": -32003, "message": str(exc)},
+                    "error": {"code": -32003, "message": "Policy denied"},
                 }
             except Exception as exc:
+                logger.warning("Spoke tool error %s: %s", toolName, redactSecrets(str(exc)))
                 return {
                     "jsonrpc": "2.0",
                     "id": reqId,
-                    "error": {"code": -32000, "message": str(exc)},
+                    "error": {"code": -32000, "message": "Internal spoke error"},
                 }
 
         return {
             "jsonrpc": "2.0",
             "id": reqId,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
+            "error": {"code": -32601, "message": "Method not found"},
         }
 
 

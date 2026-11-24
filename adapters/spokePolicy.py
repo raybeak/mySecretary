@@ -1,4 +1,4 @@
-"""Deny-by-default policy engine for Tailscale MCP spokes (T0/T1/T2 + path confinement)."""
+"""Deny-by-default policy engine with schema-locked fixed T2 actions (no arbitrary argv)."""
 
 from __future__ import annotations
 
@@ -20,33 +20,15 @@ TOOL_TIERS: dict[str, PolicyTier] = {
     "getSystemHealth": PolicyTier.T0_READONLY,
     "sendDesktopNotification": PolicyTier.T1_NOTIFY,
     "clipboardSync": PolicyTier.T1_NOTIFY,
-    "runGatedCommand": PolicyTier.T2_ASK,
+    "runFixedAction": PolicyTier.T2_ASK,
 }
 
-SAFE_T2_EXECUTABLES: frozenset[str] = frozenset(
-    {"git", "ls", "cat", "rg", "uv", "just", "systemctl", "df", "free", "uptime"}
+FIXED_T2_ACTIONS: frozenset[str] = frozenset(
+    {"git_diff_stat", "git_log_recent", "systemctl_status_user", "just_check"}
 )
 
-_FORBIDDEN_SUBCOMMANDS_OR_FLAGS: frozenset[str] = frozenset(
-    {
-        "rm",
-        "shred",
-        "dd",
-        "sudo",
-        "su",
-        "bash",
-        "sh",
-        "zsh",
-        "dash",
-        "python",
-        "python3",
-        "-c",
-        "--exec",
-        "eval",
-        "push",
-        "clean",
-        "reset",
-    }
+ALLOWED_SYSTEMD_USER_UNITS: frozenset[str] = frozenset(
+    {"mySecretaryHub.service", "mySecretarySpoke.service", "tailscaled.service"}
 )
 
 _SENSITIVE_NAMES: frozenset[str] = frozenset(
@@ -120,15 +102,46 @@ def confineToRoots(pathStr: str, allowedRoots: tuple[Path, ...]) -> Path:
     if not allowedRoots:
         raise SpokePolicyError("No allowedRoots configured")
     if isSensitivePath(pathStr):
-        raise SpokePolicyError(f"Access denied to sensitive path: {pathStr}")
+        raise SpokePolicyError("Access denied to sensitive path")
     resolved = Path(pathStr).expanduser().resolve()
     if isSensitivePath(str(resolved)):
-        raise SpokePolicyError(f"Access denied to resolved sensitive path: {resolved}")
+        raise SpokePolicyError("Access denied to resolved sensitive path")
     for root in allowedRoots:
         rootResolved = root.expanduser().resolve()
         if resolved == rootResolved or resolved.is_relative_to(rootResolved):
             return resolved
-    raise SpokePolicyError(f"Path escapes allowed workspace roots: {pathStr}")
+    raise SpokePolicyError("Path escapes allowed workspace roots")
+
+
+def buildFixedT2Argv(action: str, args: dict[str, Any], allowedRoots: tuple[Path, ...]) -> tuple[list[str], Path]:
+    """Build a strictly schema-locked argv list for fixed T2 actions (no arbitrary argv)."""
+    if action not in FIXED_T2_ACTIONS:
+        raise SpokePolicyError(f"Unsupported T2 action: {action}")
+
+    cwd = confineToRoots(str(args.get("cwd") or allowedRoots[0]), allowedRoots)
+
+    if action == "git_diff_stat":
+        return ["git", "-C", str(cwd), "--no-pager", "diff", "--stat"], cwd
+
+    if action == "git_log_recent":
+        limitRaw = args.get("limit", 5)
+        if isinstance(limitRaw, bool) or not isinstance(limitRaw, int) or not (1 <= limitRaw <= 20):
+            raise SpokePolicyError("git_log_recent limit must be int in [1, 20]")
+        return ["git", "-C", str(cwd), "--no-pager", "log", "--oneline", "-n", str(limitRaw)], cwd
+
+    if action == "systemctl_status_user":
+        unit = str(args.get("unit", "")).strip()
+        if unit not in ALLOWED_SYSTEMD_USER_UNITS:
+            raise SpokePolicyError("Unit not in ALLOWED_SYSTEMD_USER_UNITS")
+        return ["systemctl", "--user", "status", "--no-pager", unit], cwd
+
+    if action == "just_check":
+        # Strictly run `just check` only on an explicitly registered root directory.
+        if cwd not in allowedRoots:
+            raise SpokePolicyError("just_check allowed only at exact workspace root")
+        return ["just", "check"], cwd
+
+    raise SpokePolicyError("Unsupported T2 action")
 
 
 class SpokePolicyEngine:
@@ -152,18 +165,14 @@ class SpokePolicyEngine:
         requiredTier = TOOL_TIERS[toolName]
 
         if not isToolAllowed(self.profile, requiredTier):
-            raise SpokePolicyError(
-                f"Profile '{self.profile.name}' ceiling {self.profile.policyTierCeiling.name} "
-                f"blocks {toolName} ({requiredTier.name})"
-            )
+            raise SpokePolicyError("Tool exceeds active profile policy_tier_ceiling")
 
         try:
             self._validateArguments(toolName, args)
         except SpokePolicyError:
             raise
         except Exception as exc:
-            # Fail closed if any predicate raises unexpectedly.
-            raise SpokePolicyError(f"Policy predicate failed closed for {toolName}: {exc}") from exc
+            raise SpokePolicyError("Policy predicate failed closed") from exc
 
         if requiredTier == PolicyTier.T2_ASK:
             if self.approvalHandler is None:
@@ -171,9 +180,9 @@ class SpokePolicyEngine:
             try:
                 approved = bool(self.approvalHandler(toolName, args))
             except Exception as exc:
-                raise SpokePolicyError(f"Approval handler failed closed: {exc}") from exc
+                raise SpokePolicyError("Approval handler failed closed") from exc
             if not approved:
-                raise SpokePolicyError(f"User denied T2 tool '{toolName}'")
+                raise SpokePolicyError("User denied T2 tool")
 
         return requiredTier
 
@@ -190,22 +199,6 @@ class SpokePolicyEngine:
                 confineToRoots(repoArg, self.allowedRoots)
             return
 
-        if toolName == "runGatedCommand":
-            argv = args.get("argv")
-            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-                raise SpokePolicyError("runGatedCommand requires non-empty list[str] argv")
-            exe = os.path.basename(argv[0])
-            if exe not in SAFE_T2_EXECUTABLES:
-                raise SpokePolicyError(f"Executable '{exe}' is not in SAFE_T2_EXECUTABLES")
-
-            for token in argv[1:]:
-                low = token.lower()
-                if low in _FORBIDDEN_SUBCOMMANDS_OR_FLAGS:
-                    raise SpokePolicyError(f"Forbidden command argument '{token}'")
-                if isSensitivePath(token):
-                    raise SpokePolicyError(f"Sensitive path blocked in command argument: {token}")
-                if token.startswith("/") or token.startswith("~") or ".." in Path(token).parts:
-                    confineToRoots(token, self.allowedRoots)
-
-            cwd = str(args.get("cwd", self.allowedRoots[0]))
-            confineToRoots(cwd, self.allowedRoots)
+        if toolName == "runFixedAction":
+            action = str(args.get("action", "")).strip()
+            buildFixedT2Argv(action, args, self.allowedRoots)

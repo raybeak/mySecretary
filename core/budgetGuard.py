@@ -1,8 +1,8 @@
-"""Hard financial circuit breaker protecting the $17/mo OpenGateway budget."""
+"""Atomic financial circuit breaker protecting the $17/mo OpenGateway budget."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
 from core.memoryStore import MemoryStore
@@ -20,7 +20,6 @@ DEFAULT_PRICING: MappingProxyType[str, ModelPricing] = MappingProxyType(
         "z-ai/glm-5.3-flash-ultrafast": ModelPricing(
             inputPer1M=0.045, cachedPer1M=0.009, outputPer1M=0.15
         ),
-        # Conservative local caps for Sionic models until exact provider rates are pinned.
         "sionic-ai/jev-omni": ModelPricing(
             inputPer1M=0.10, cachedPer1M=0.01, outputPer1M=0.40
         ),
@@ -44,9 +43,31 @@ ECO_OPENGATEWAY_MODELS: frozenset[str] = frozenset(
     }
 )
 
+MAX_TOKENS_PER_CALL = 2_000_000
+
+
+def validateTokenCounts(
+    inputTokens: int, cachedTokens: int, outputTokens: int
+) -> tuple[int, int, int]:
+    """Validate integer token invariants (non-bool, bounded, cached <= input)."""
+    for label, val in (
+        ("inputTokens", inputTokens),
+        ("cachedTokens", cachedTokens),
+        ("outputTokens", outputTokens),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"{label} must be an integer")
+        if val < 0 or val > MAX_TOKENS_PER_CALL:
+            raise ValueError(f"{label} out of allowed bounds [0, {MAX_TOKENS_PER_CALL}]: {val}")
+    if cachedTokens > inputTokens:
+        raise ValueError(
+            f"cachedTokens ({cachedTokens}) cannot exceed inputTokens ({inputTokens})"
+        )
+    return inputTokens, cachedTokens, outputTokens
+
 
 class BudgetGuard:
-    """Enforces daily ($0.50), soft ($10.00), and hard ($15.00) USD spend limits."""
+    """Enforces daily ($0.50), soft ($10.00), and hard ($15.00) USD spend limits atomically."""
 
     def __init__(
         self,
@@ -89,14 +110,13 @@ class BudgetGuard:
         outputTokens: int = 0,
     ) -> float:
         """Compute exact USD cost for a single call."""
-        if inputTokens < 0 or cachedTokens < 0 or outputTokens < 0:
-            raise ValueError("Token counts must be non-negative")
+        inTok, cacheTok, outTok = validateTokenCounts(inputTokens, cachedTokens, outputTokens)
         pricing = self.getPricing(model)
-        nonCachedInput = max(0, inputTokens - cachedTokens)
+        nonCachedInput = inTok - cacheTok
         return (
             (nonCachedInput / 1_000_000.0) * pricing.inputPer1M
-            + (cachedTokens / 1_000_000.0) * pricing.cachedPer1M
-            + (outputTokens / 1_000_000.0) * pricing.outputPer1M
+            + (cacheTok / 1_000_000.0) * pricing.cachedPer1M
+            + (outTok / 1_000_000.0) * pricing.outputPer1M
         )
 
     def recordUsage(
@@ -111,35 +131,35 @@ class BudgetGuard:
         note: str = "",
         recordedAt: datetime | None = None,
     ) -> TokenUsageRecord:
-        """Compute cost and append a ledger record."""
+        """Validate tokens, compute cost, and append a settled ledger record."""
+        inTok, cacheTok, outTok = validateTokenCounts(inputTokens, cachedTokens, outputTokens)
         costUsd = self.estimateCostUsd(
             model,
-            inputTokens=inputTokens,
-            cachedTokens=cachedTokens,
-            outputTokens=outputTokens,
+            inputTokens=inTok,
+            cachedTokens=cacheTok,
+            outputTokens=outTok,
         )
         return self.store.recordTokenUsage(
             provider=provider,
             model=model,
             tier=tier,
-            inputTokens=inputTokens,
-            cachedTokens=cachedTokens,
-            outputTokens=outputTokens,
+            inputTokens=inTok,
+            cachedTokens=cacheTok,
+            outputTokens=outTok,
             costUsd=costUsd,
             note=note,
             recordedAt=recordedAt,
+            status="SETTLED",
         )
 
-    def canCall(
+    def _evaluatePolicy(
         self,
         tier: ModelTier,
         model: str,
-        *,
-        now: datetime | None = None,
+        dailySpend: float,
+        monthlySpend: float,
+        reserveCostUsd: float = 0.0,
     ) -> BudgetDecision:
-        """Evaluate whether a model invocation is permitted under active budget caps."""
-        dailySpend, monthlySpend = self.store.getSpendSummary(now=now)
-
         if tier == ModelTier.L0_DETERMINISTIC:
             return BudgetDecision(
                 allowed=True,
@@ -166,10 +186,9 @@ class BudgetGuard:
                 monthlySpendUsd=monthlySpend,
             )
 
-        # Validate pricing before permitting any paid API request (fail closed).
         self.getPricing(model)
 
-        if monthlySpend >= self.monthlyHardCapUsd:
+        if monthlySpend >= self.monthlyHardCapUsd or (monthlySpend + reserveCostUsd) > self.monthlyHardCapUsd:
             return BudgetDecision(
                 allowed=False,
                 reason=f"Monthly hard circuit breaker reached (${monthlySpend:.4f} >= ${self.monthlyHardCapUsd:.2f})",
@@ -178,7 +197,7 @@ class BudgetGuard:
                 monthlySpendUsd=monthlySpend,
             )
 
-        if dailySpend >= self.dailyCapUsd:
+        if dailySpend >= self.dailyCapUsd or (dailySpend + reserveCostUsd) > self.dailyCapUsd:
             return BudgetDecision(
                 allowed=False,
                 reason=f"Daily spend cap reached (${dailySpend:.4f} >= ${self.dailyCapUsd:.2f})",
@@ -214,3 +233,138 @@ class BudgetGuard:
             dailySpendUsd=dailySpend,
             monthlySpendUsd=monthlySpend,
         )
+
+    def canCall(
+        self,
+        tier: ModelTier,
+        model: str,
+        *,
+        now: datetime | None = None,
+    ) -> BudgetDecision:
+        """Read-only budget evaluation."""
+        dailySpend, monthlySpend = self.store.getSpendSummary(now=now)
+        return self._evaluatePolicy(tier, model, dailySpend, monthlySpend, reserveCostUsd=0.0)
+
+    def reserveAndCheck(
+        self,
+        tier: ModelTier,
+        model: str,
+        *,
+        provider: str,
+        maxEstimatedCostUsd: float = 0.02,
+        now: datetime | None = None,
+        ttlSeconds: int = 300,
+    ) -> tuple[BudgetDecision, int | None]:
+        """Atomically check budget and reserve headroom inside BEGIN IMMEDIATE."""
+        if maxEstimatedCostUsd < 0:
+            raise ValueError("maxEstimatedCostUsd must be non-negative")
+
+        ref = now or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        refUtc = ref.astimezone(timezone.utc)
+        nowIso = refUtc.isoformat()
+        dayStart = refUtc.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        monthStart = refUtc.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+        expIso = (refUtc + timedelta(seconds=ttlSeconds)).isoformat()
+
+        if tier == ModelTier.L0_DETERMINISTIC or tier == ModelTier.L2_AGY_CLI:
+            return self.canCall(tier, model, now=refUtc), None
+
+        self.getPricing(model)
+
+        with self.store._lock:
+            self.store._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self.store._conn.execute(
+                    "UPDATE tokenLedger SET status = 'RELEASED', costUsd = 0.0 WHERE status = 'RESERVED' AND expiresAt <= ?",
+                    (nowIso,),
+                )
+                dRow = self.store._conn.execute(
+                    """
+                    SELECT COALESCE(SUM(costUsd), 0.0) AS total FROM tokenLedger
+                    WHERE recordedAt >= ? AND status IN ('SETTLED', 'RESERVED')
+                    """,
+                    (dayStart,),
+                ).fetchone()
+                mRow = self.store._conn.execute(
+                    """
+                    SELECT COALESCE(SUM(costUsd), 0.0) AS total FROM tokenLedger
+                    WHERE recordedAt >= ? AND status IN ('SETTLED', 'RESERVED')
+                    """,
+                    (monthStart,),
+                ).fetchone()
+                dailySpend = float(dRow["total"]) if dRow else 0.0
+                monthlySpend = float(mRow["total"]) if mRow else 0.0
+
+                decision = self._evaluatePolicy(
+                    tier, model, dailySpend, monthlySpend, reserveCostUsd=maxEstimatedCostUsd
+                )
+                if not decision.allowed:
+                    self.store._conn.execute("ROLLBACK;")
+                    return decision, None
+
+                cur = self.store._conn.execute(
+                    """
+                    INSERT INTO tokenLedger (
+                        recordedAt, provider, model, tier,
+                        inputTokens, cachedTokens, outputTokens, costUsd, note, status, expiresAt
+                    )
+                    VALUES (?, ?, ?, ?, 0, 0, 0, ?, 'reserved', 'RESERVED', ?)
+                    """,
+                    (nowIso, provider, model, tier.value, maxEstimatedCostUsd, expIso),
+                )
+                self.store._conn.execute("COMMIT;")
+                return decision, int(cur.lastrowid)
+            except Exception:
+                self.store._conn.execute("ROLLBACK;")
+                raise
+
+    def settleReservation(
+        self,
+        reservationId: int,
+        *,
+        model: str,
+        inputTokens: int,
+        cachedTokens: int = 0,
+        outputTokens: int = 0,
+    ) -> float:
+        """Finalize a RESERVED entry with exact token counts and USD cost."""
+        inTok, cacheTok, outTok = validateTokenCounts(inputTokens, cachedTokens, outputTokens)
+        actualCost = self.estimateCostUsd(
+            model,
+            inputTokens=inTok,
+            cachedTokens=cacheTok,
+            outputTokens=outTok,
+        )
+        with self.store._lock:
+            self.store._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self.store._conn.execute(
+                    """
+                    UPDATE tokenLedger
+                    SET inputTokens = ?, cachedTokens = ?, outputTokens = ?,
+                        costUsd = ?, status = 'SETTLED', note = ''
+                    WHERE id = ?
+                    """,
+                    (inTok, cacheTok, outTok, actualCost, reservationId),
+                )
+                self.store._conn.execute("COMMIT;")
+            except Exception:
+                self.store._conn.execute("ROLLBACK;")
+                raise
+        return actualCost
+
+    def releaseReservation(self, reservationId: int) -> None:
+        """Release a RESERVED entry when an upstream call fails before billing."""
+        with self.store._lock:
+            self.store._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self.store._conn.execute(
+                    "UPDATE tokenLedger SET costUsd = 0.0, status = 'RELEASED' WHERE id = ? AND status = 'RESERVED'",
+                    (reservationId,),
+                )
+                self.store._conn.execute("COMMIT;")
+            except Exception:
+                self.store._conn.execute("ROLLBACK;")
+                raise

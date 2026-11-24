@@ -7,12 +7,18 @@ from core.memoryStore import MemoryStore
 from core.models import PolicyTier
 
 
-def testWalAndIdempotentSchema(tmp_path: Path) -> None:
+def testWalAndIdempotentSchemaAndShmReject(tmp_path: Path) -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="/dev/shm"):
+        MemoryStore(Path("/dev/shm/bad_secretary.db"))
+
     dbPath = tmp_path / "secretary.db"
     with MemoryStore(dbPath) as store:
         store.initSchema()
         store.initSchema()  # idempotent
         assert store.journalMode().lower() == "wal"
+        assert (dbPath.stat().st_mode & 0o777) == 0o600
         assert {
             "episodes",
             "episodesFts",
@@ -20,6 +26,9 @@ def testWalAndIdempotentSchema(tmp_path: Path) -> None:
             "scheduleCache",
             "tokenLedger",
             "deviceQueue",
+            "botState",
+            "processedUpdates",
+            "briefingRuns",
         } <= store.listTables()
 
 

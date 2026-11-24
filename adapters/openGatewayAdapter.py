@@ -1,4 +1,4 @@
-"""OpenGateway (OpenAI-compatible) L1 model adapter gated by BudgetGuard."""
+"""OpenGateway (OpenAI-compatible) L1 model adapter with atomic BudgetGuard reservation."""
 
 from __future__ import annotations
 
@@ -31,14 +31,13 @@ def _defaultPostJson(
             data = json.loads(resp.read().decode("utf-8"))
             return int(resp.status), data
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise OpenGatewayError(f"OpenGateway HTTP {exc.code}: {detail}") from exc
+        raise OpenGatewayError(f"OpenGateway HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise OpenGatewayError(f"OpenGateway network error: {exc.reason}") from exc
 
 
 class OpenGatewayAdapter:
-    """Calls OpenGateway low-cost models subject to BudgetGuard caps."""
+    """Calls OpenGateway low-cost models with atomic reserve-and-settle accounting."""
 
     def __init__(
         self,
@@ -48,6 +47,7 @@ class OpenGatewayAdapter:
         baseUrl: str = "https://apis.opengateway.ai/v1",
         httpPost: HttpPostJsonFn | None = None,
         timeoutSec: float = 30.0,
+        reservationHeadroomUsd: float = 0.02,
     ) -> None:
         if not apiKey.strip():
             raise ValueError("OPENGATEWAY_API_KEY must be non-empty")
@@ -56,6 +56,7 @@ class OpenGatewayAdapter:
         self.baseUrl = baseUrl.rstrip("/")
         self._httpPost = httpPost or _defaultPostJson
         self._timeoutSec = timeoutSec
+        self._reservationHeadroomUsd = reservationHeadroomUsd
 
     async def generate(
         self,
@@ -65,8 +66,13 @@ class OpenGatewayAdapter:
         systemPrompt: str = "",
         maxTokens: int = 800,
     ) -> ModelResponse:
-        """Invoke OpenGateway /chat/completions after verifying BudgetGuard."""
-        decision = self.budgetGuard.canCall(ModelTier.L1_OPENGATEWAY, model)
+        """Invoke OpenGateway /chat/completions atomically reserving budget first."""
+        decision, reservationId = self.budgetGuard.reserveAndCheck(
+            ModelTier.L1_OPENGATEWAY,
+            model,
+            provider="opengateway",
+            maxEstimatedCostUsd=self._reservationHeadroomUsd,
+        )
         if not decision.allowed:
             raise BudgetBlockedError(decision.reason)
 
@@ -88,11 +94,17 @@ class OpenGatewayAdapter:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        status, resp = self._httpPost(
-            f"{self.baseUrl}/chat/completions", headers, payload, self._timeoutSec
-        )
-        if status >= 400:
-            raise OpenGatewayError(f"OpenGateway returned status {status}")
+
+        try:
+            status, resp = self._httpPost(
+                f"{self.baseUrl}/chat/completions", headers, payload, self._timeoutSec
+            )
+            if status >= 400:
+                raise OpenGatewayError(f"OpenGateway returned status {status}")
+        except Exception:
+            if reservationId is not None:
+                self.budgetGuard.releaseReservation(reservationId)
+            raise
 
         choices = resp.get("choices") or []
         text = ""
@@ -104,16 +116,29 @@ class OpenGatewayAdapter:
         inputTokens = int(usage.get("prompt_tokens", 0))
         outputTokens = int(usage.get("completion_tokens", 0))
         details = usage.get("prompt_tokens_details") or {}
-        cachedTokens = int(details.get("cached_tokens", usage.get("cached_tokens", 0)))
-
-        ledgerRec = self.budgetGuard.recordUsage(
-            provider="opengateway",
-            model=model,
-            tier=ModelTier.L1_OPENGATEWAY,
-            inputTokens=inputTokens,
-            cachedTokens=cachedTokens,
-            outputTokens=outputTokens,
+        cachedTokens = min(
+            int(details.get("cached_tokens", usage.get("cached_tokens", 0))),
+            inputTokens,
         )
+
+        if reservationId is not None:
+            actualCost = self.budgetGuard.settleReservation(
+                reservationId,
+                model=model,
+                inputTokens=inputTokens,
+                cachedTokens=cachedTokens,
+                outputTokens=outputTokens,
+            )
+        else:
+            actualCost = self.budgetGuard.recordUsage(
+                provider="opengateway",
+                model=model,
+                tier=ModelTier.L1_OPENGATEWAY,
+                inputTokens=inputTokens,
+                cachedTokens=cachedTokens,
+                outputTokens=outputTokens,
+            ).costUsd
+
         return ModelResponse(
             provider="opengateway",
             model=model,
@@ -122,5 +147,5 @@ class OpenGatewayAdapter:
             inputTokens=inputTokens,
             cachedTokens=cachedTokens,
             outputTokens=outputTokens,
-            costUsd=ledgerRec.costUsd,
+            costUsd=actualCost,
         )

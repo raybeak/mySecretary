@@ -1,4 +1,4 @@
-"""Unit tests for Unit 3 Tailscale MCP Spoke, PolicyEngine, and DeviceSpokeClient."""
+"""Unit tests for Unit 3 Tailscale MCP Spoke, fixed T2 actions, O_NOFOLLOW, and RPC errors."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def testBindAddressValidationRejectsWildcardAndPublicIps() -> None:
             validateBindAddress(bad)
 
 
-def testPolicyDeniesSchoolT1T2AndSensitivePathsAndUnapprovedT2(tmp_path: Path) -> None:
+def testPolicyDeniesArbitraryCommandsSchoolT1T2AndSensitivePaths(tmp_path: Path) -> None:
     root = tmp_path / "ws"
     root.mkdir()
     (root / "notes.txt").write_text("hello", encoding="utf-8")
@@ -49,40 +49,62 @@ def testPolicyDeniesSchoolT1T2AndSensitivePathsAndUnapprovedT2(tmp_path: Path) -
     school = loadProfileByName(PROFILES_DIR, "schoolExample")
     schoolEngine = SpokePolicyEngine(profile=school, allowedRoots=(root,))
     assert schoolEngine.authorize("getSystemHealth", {}) == PolicyTier.T0_READONLY
-    with pytest.raises(SpokePolicyError, match="T0_READONLY"):
+    with pytest.raises(SpokePolicyError):
         schoolEngine.authorize("sendDesktopNotification", {"body": "hi"})
-    with pytest.raises(SpokePolicyError, match="T0_READONLY"):
-        schoolEngine.authorize("runGatedCommand", {"argv": ["git", "status"]})
+    with pytest.raises(SpokePolicyError):
+        schoolEngine.authorize("runFixedAction", {"action": "git_diff_stat"})
 
     personal = loadProfileByName(PROFILES_DIR, "personal")
     noHandler = SpokePolicyEngine(profile=personal, allowedRoots=(root,), approvalHandler=None)
     with pytest.raises(SpokePolicyError, match="requires an approvalHandler"):
-        noHandler.authorize("runGatedCommand", {"argv": ["git", "status"]})
+        noHandler.authorize("runFixedAction", {"action": "git_diff_stat"})
 
     deniedHandler = SpokePolicyEngine(
         profile=personal, allowedRoots=(root,), approvalHandler=lambda *_: False
     )
     with pytest.raises(SpokePolicyError, match="User denied"):
-        deniedHandler.authorize("runGatedCommand", {"argv": ["git", "status"]})
+        deniedHandler.authorize("runFixedAction", {"action": "git_diff_stat"})
 
     approvedHandler = SpokePolicyEngine(
         profile=personal, allowedRoots=(root,), approvalHandler=lambda *_: True
     )
-    # Disallowed executable, dangerous flag, and sensitive path blocked even if handler approves
+    # Arbitrary command tool no longer exists; unknown actions & non-allowlisted units rejected
     with pytest.raises(SpokePolicyError):
-        approvedHandler.authorize("runGatedCommand", {"argv": ["bash", "-c", "id"]})
+        approvedHandler.authorize("runGatedCommand", {"argv": ["git", "-c", "core.pager=id", "status"]})
     with pytest.raises(SpokePolicyError):
-        approvedHandler.authorize("runGatedCommand", {"argv": ["cat", str(Path.home() / ".ssh/id_ed25519")]})
+        approvedHandler.authorize("runFixedAction", {"action": "bash_exec"})
+    with pytest.raises(SpokePolicyError):
+        approvedHandler.authorize(
+            "runFixedAction", {"action": "systemctl_status_user", "unit": "sshd.service"}
+        )
+    with pytest.raises(SpokePolicyError):
+        approvedHandler.authorize("runFixedAction", {"action": "git_log_recent", "limit": 999})
     with pytest.raises(SpokePolicyError):
         approvedHandler.authorize("searchWorkspace", {"query": "x", "root": "/etc"})
-    assert approvedHandler.authorize("runGatedCommand", {"argv": ["ls", "-la"], "cwd": str(root)}) == PolicyTier.T2_ASK
+
+    assert (
+        approvedHandler.authorize(
+            "runFixedAction", {"action": "git_diff_stat", "cwd": str(root)}
+        )
+        == PolicyTier.T2_ASK
+    )
+    assert (
+        approvedHandler.authorize(
+            "runFixedAction",
+            {"action": "systemctl_status_user", "unit": "mySecretaryHub.service"},
+        )
+        == PolicyTier.T2_ASK
+    )
 
 
-def testLiveLoopbackSpokeAuthBodyLimitAndOfflineClientQueue(tmp_path: Path) -> None:
+def testLiveLoopbackSpokeAuthBodyLimitSymlinkSkipAndGenericErrors(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "readme.md").write_text("robotics schedule ok\n", encoding="utf-8")
     (ws / ".env").write_text("SECRET=should_never_appear\n", encoding="utf-8")
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("robotics SECRET_OUTSIDE_SYMLINK\n", encoding="utf-8")
+    (ws / "evil_symlink.txt").symlink_to(outside)
 
     personal = loadProfileByName(PROFILES_DIR, "personal")
     engine = SpokePolicyEngine(profile=personal, allowedRoots=(ws,), approvalHandler=lambda *_: False)
@@ -121,7 +143,18 @@ def testLiveLoopbackSpokeAuthBodyLimitAndOfflineClientQueue(tmp_path: Path) -> N
             urllib.request.urlopen(reqBig, timeout=5.0)
         assert exc413.value.code == 413
 
-        # 3. Authorized searchWorkspace returns readme.md and skips .env
+        # 3. Policy denial returns generic message without leaking internals
+        deniedResp = spoke.handleRpcPayload(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "searchWorkspace", "arguments": {"query": "x", "root": "/etc/shadow"}},
+            }
+        )
+        assert deniedResp["error"]["message"] == "Policy denied"
+
+        # 4. Authorized searchWorkspace returns readme.md and skips .env AND symlinks
         with MemoryStore(tmp_path / "client.db") as store:
             store.initSchema()
             client = DeviceSpokeClient(
@@ -142,7 +175,7 @@ def testLiveLoopbackSpokeAuthBodyLimitAndOfflineClientQueue(tmp_path: Path) -> N
             assert len(matches) == 1
             assert matches[0]["file"].endswith("readme.md")
 
-            # 4. Offline desktop endpoint queues into SQLite deviceQueue
+            # 5. Offline desktop endpoint queues into SQLite deviceQueue
             queued = asyncio.run(
                 client.invokeTool(
                     "desktop",

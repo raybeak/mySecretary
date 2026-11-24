@@ -1,11 +1,13 @@
-"""RFC 5545 ICS read-only feed adapter and cross-source CompositeScheduleService."""
+"""RFC 5545 ICS read-only feed adapter with DNS-rebinding & redirect-proof HTTPS."""
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
+import socket
+import ssl
 import urllib.parse
-import urllib.request
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
@@ -17,7 +19,25 @@ from ports.schedulePort import ScheduleEvent, SchedulePort, TaskItem
 HttpTextFn = Callable[[str, float], str]
 
 
-def _validateHttpsFeedUrl(url: str) -> str:
+def _isGlobalPublicIp(ipStr: str) -> bool:
+    ip = ipaddress.ip_address(ipStr)
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _resolveAndPinHttpsHost(
+    url: str,
+    *,
+    resolver: Callable[..., list[tuple[Any, ...]]] | None = None,
+) -> tuple[str, int, str, str]:
+    """Validate https URL, resolve DNS, block any private/loopback IP, return (host, port, path, pinnedIp)."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"ICS feed URL must use https:// scheme, got {parsed.scheme!r}")
@@ -26,21 +46,78 @@ def _validateHttpsFeedUrl(url: str) -> str:
         raise ValueError("ICS feed URL missing hostname")
     if host.lower() in {"localhost", "metadata.google.internal"}:
         raise ValueError(f"Blocked internal ICS feed host: {host}")
+
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        ipObj = ipaddress.ip_address(host)
+        if not _isGlobalPublicIp(str(ipObj)):
             raise ValueError(f"Blocked non-public IP in ICS feed URL: {host}")
+        return host, port, path, str(ipObj)
     except ValueError as exc:
         if "Blocked non-public IP" in str(exc):
             raise
-    return url
+
+    getaddr = resolver or socket.getaddrinfo
+    infos = getaddr(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for {host}")
+
+    resolvedIps: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        ipStr = str(sockaddr[0])
+        if not _isGlobalPublicIp(ipStr):
+            raise ValueError(f"Blocked DNS-resolved non-public IP {ipStr} for host {host}")
+        resolvedIps.append(ipStr)
+
+    return host, port, path, resolvedIps[0]
+
+
+class _PinnedSniHttpsConnection(http.client.HTTPSConnection):
+    """Connects directly to the pre-verified IP while validating TLS SNI against hostname."""
+
+    def __init__(
+        self,
+        *,
+        connectIp: str,
+        sniHost: str,
+        port: int,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(connectIp, port=port, timeout=timeout, context=context)
+        self._connectIp = connectIp
+        self._sniHost = sniHost
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._connectIp, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sniHost)
 
 
 def _defaultFetchHttpsText(url: str, timeoutSec: float) -> str:
-    safeUrl = _validateHttpsFeedUrl(url)
-    req = urllib.request.Request(safeUrl, headers={"Accept": "text/calendar"})
-    with urllib.request.urlopen(req, timeout=timeoutSec) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    host, port, path, pinnedIp = _resolveAndPinHttpsHost(url)
+    ctx = ssl.create_default_context()
+    conn = _PinnedSniHttpsConnection(
+        connectIp=pinnedIp,
+        sniHost=host,
+        port=port,
+        timeout=timeoutSec,
+        context=ctx,
+    )
+    try:
+        conn.request("GET", path, headers={"Host": host, "Accept": "text/calendar"})
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError(f"Blocked HTTP redirect ({resp.status}) on ICS feed")
+        if resp.status >= 400:
+            raise RuntimeError(f"ICS feed HTTP {resp.status}")
+        return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    finally:
+        conn.close()
 
 
 def _unfoldIcsLines(icsText: str) -> list[str]:
@@ -144,7 +221,7 @@ def parseIcsEvents(
 
 
 class IcsFeedAdapter:
-    """Read-only ICS calendar feed reader with optional SQLite cache sync."""
+    """Read-only ICS calendar feed reader with DNS-rebinding SSRF protection."""
 
     def __init__(
         self,
@@ -160,7 +237,18 @@ class IcsFeedAdapter:
         if bool(feedUrl) == bool(localFilePath):
             raise ValueError("Specify exactly one of feedUrl or localFilePath")
         if feedUrl is not None:
-            _validateHttpsFeedUrl(feedUrl)
+            parsed = urllib.parse.urlparse(feedUrl)
+            if parsed.scheme.lower() != "https" or not (parsed.hostname or "").strip():
+                raise ValueError(f"ICS feed URL must be valid https:// URL, got {feedUrl!r}")
+            host = (parsed.hostname or "").strip()
+            if host.lower() in {"localhost", "metadata.google.internal"}:
+                raise ValueError(f"Blocked internal ICS feed host: {host}")
+            try:
+                if not _isGlobalPublicIp(host):
+                    raise ValueError(f"Blocked non-public IP in ICS feed URL: {host}")
+            except ValueError as exc:
+                if "Blocked non-public IP" in str(exc):
+                    raise
         self.sourceName = sourceName
         self.feedUrl = feedUrl
         self.localFilePath = localFilePath
@@ -178,7 +266,6 @@ class IcsFeedAdapter:
     ) -> list[ScheduleEvent]:
         """Fetch/parse ICS feed and filter events overlapping [startAt, endAt]."""
         if self.feedUrl is not None:
-            _validateHttpsFeedUrl(self.feedUrl)
             icsText = self._fetchText(self.feedUrl, self._timeoutSec)
         else:
             assert self.localFilePath is not None
@@ -200,41 +287,47 @@ class IcsFeedAdapter:
     @staticmethod
     def _cacheEvents(store: MemoryStore, events: list[ScheduleEvent]) -> None:
         syncedAt = datetime.now(timezone.utc).isoformat()
-        for ev in events:
-            raw = json.dumps(
-                {
-                    "title": ev.title,
-                    "location": ev.location,
-                    "readOnly": ev.readOnly,
-                },
-                ensure_ascii=False,
-            )
-            store._conn.execute(
-                """
-                INSERT INTO scheduleCache (
-                    source, externalId, title, startIso, endIso, domainTag, rawJson, syncedAt
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source, externalId) DO UPDATE SET
-                    title = excluded.title,
-                    startIso = excluded.startIso,
-                    endIso = excluded.endIso,
-                    domainTag = excluded.domainTag,
-                    rawJson = excluded.rawJson,
-                    syncedAt = excluded.syncedAt
-                """,
-                (
-                    ev.source,
-                    ev.externalId,
-                    ev.title,
-                    ev.startAt.isoformat(),
-                    ev.endAt.isoformat(),
-                    ev.domainTag,
-                    raw,
-                    syncedAt,
-                ),
-            )
-        store._conn.commit()
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for ev in events:
+                    raw = json.dumps(
+                        {
+                            "title": ev.title,
+                            "location": ev.location,
+                            "readOnly": ev.readOnly,
+                        },
+                        ensure_ascii=False,
+                    )
+                    store._conn.execute(
+                        """
+                        INSERT INTO scheduleCache (
+                            source, externalId, title, startIso, endIso, domainTag, rawJson, syncedAt
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source, externalId) DO UPDATE SET
+                            title = excluded.title,
+                            startIso = excluded.startIso,
+                            endIso = excluded.endIso,
+                            domainTag = excluded.domainTag,
+                            rawJson = excluded.rawJson,
+                            syncedAt = excluded.syncedAt
+                        """,
+                        (
+                            ev.source,
+                            ev.externalId,
+                            ev.title,
+                            ev.startAt.isoformat(),
+                            ev.endAt.isoformat(),
+                            ev.domainTag,
+                            raw,
+                            syncedAt,
+                        ),
+                    )
+                store._conn.execute("COMMIT;")
+            except Exception:
+                store._conn.execute("ROLLBACK;")
+                raise
 
 
 class CompositeScheduleService:

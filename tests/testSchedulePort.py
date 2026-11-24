@@ -15,7 +15,12 @@ from adapters.googleScheduleAdapter import (
     GoogleScheduleAdapter,
     ScheduleAdapterError,
 )
-from adapters.icsFeedAdapter import CompositeScheduleService, IcsFeedAdapter, parseIcsEvents
+from adapters.icsFeedAdapter import (
+    CompositeScheduleService,
+    IcsFeedAdapter,
+    _resolveAndPinHttpsHost,
+    parseIcsEvents,
+)
 from adapters.oauthBootstrap import (
     buildAuthorizationUrl,
     generatePkcePair,
@@ -182,6 +187,12 @@ def testIcsParsingSsrfBlockAndCompositeConflicts(tmp_path: Path) -> None:
         IcsFeedAdapter(sourceName="bad2", feedUrl="http://example.com/cal.ics")
     with pytest.raises(ValueError, match="Blocked"):
         IcsFeedAdapter(sourceName="bad3", feedUrl="https://127.0.0.1/cal.ics")
+    # DNS rebinding simulation: hostname resolves to private IP 169.254.169.254
+    with pytest.raises(ValueError, match="Blocked DNS-resolved non-public IP"):
+        _resolveAndPinHttpsHost(
+            "https://rebind.example.com/cal.ics",
+            resolver=lambda *a, **kw: [(2, 1, 6, "", ("169.254.169.254", 443))],
+        )
 
     icsFile = tmp_path / "school.ics"
     icsFile.write_text(icsSample, encoding="utf-8")

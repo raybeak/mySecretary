@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 from dataclasses import dataclass
 from typing import Callable
 
-from core.budgetGuard import BudgetGuard
+from core.budgetGuard import MAX_TOKENS_PER_CALL, BudgetGuard
 from core.models import ModelTier
 from ports.modelPort import ModelResponse
 
+logger = logging.getLogger(__name__)
 _SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
@@ -43,8 +45,16 @@ def _defaultRunner(argv: list[str], timeoutSec: float) -> CliExecResult:
     return CliExecResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
 
+def _sanitizeTokenInt(raw: object) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    if raw < 0:
+        return 0
+    return min(raw, MAX_TOKENS_PER_CALL)
+
+
 def _extractTextFromJson(rawStdout: str) -> tuple[str, int, int]:
-    """Extract assistant response text and optional token counts from `agy --output-format json`."""
+    """Extract assistant response text and bounded token counts from `agy --output-format json`."""
     stripped = rawStdout.strip()
     if not stripped:
         return "", 0, 0
@@ -64,8 +74,8 @@ def _extractTextFromJson(rawStdout: str) -> tuple[str, int, int]:
         if not text and isinstance(parsed.get("result"), str):
             text = parsed["result"]
         usage = parsed.get("usage") or {}
-        inTok = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
-        outTok = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+        inTok = _sanitizeTokenInt(usage.get("input_tokens", usage.get("prompt_tokens", 0)))
+        outTok = _sanitizeTokenInt(usage.get("output_tokens", usage.get("completion_tokens", 0)))
         return str(text or stripped), inTok, outTok
     return stripped, 0, 0
 
@@ -127,8 +137,8 @@ class AgyCliAdapter:
 
         res = self._runner(argv, self._timeoutSec)
         if res.returncode != 0:
-            errSnippet = (res.stderr or res.stdout)[:300].strip()
-            raise AgyCliError(f"agy CLI exited with {res.returncode}: {errSnippet}")
+            logger.warning("agy CLI failed with exit code %s", res.returncode)
+            raise AgyCliError(f"agy CLI execution failed (exit={res.returncode})")
 
         text, inTok, outTok = _extractTextFromJson(res.stdout)
         self.budgetGuard.recordUsage(
