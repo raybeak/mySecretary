@@ -181,8 +181,17 @@ class ProactiveScheduler:
                     text="",
                 )
 
-        text, usedLlm = await self.buildMorningBriefing(nowUtc)
-        await self.chatPort.sendMessage(OutgoingMessage(chatId=chatId, text=text))
+        try:
+            text, usedLlm = await self.buildMorningBriefing(nowUtc)
+            await self.chatPort.sendMessage(OutgoingMessage(chatId=chatId, text=text))
+        except Exception:
+            if not force:
+                self.memoryStore.releaseBriefingSlot(
+                    runDate=localDateStr,
+                    profileName=self.profile.name,
+                    kind="morning_briefing",
+                )
+            raise
         self.memoryStore.addEpisode(
             device="hub-scheduler",
             domainTag=self.profile.domainTags[0],

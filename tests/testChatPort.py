@@ -109,6 +109,62 @@ def testUnauthorizedUserForgedCallbackAndDuplicateUpdateDropped(tmp_path: Path) 
         assert okFirst is True
         assert okReplay is False
         assert seen == ["/tasks"]
+        # Failed handler must NOT mark update_id as processed so retry succeeds
+        attempts = [0]
+
+        async def flakyHandler(msg: Any) -> None:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient error")
+
+        with pytest.raises(RuntimeError, match="transient error"):
+            asyncio.run(
+                adapter.processUpdate(
+                    {"update_id": 13, "message": {"from": {"id": 100000001}, "chat": {"id": 100000001}, "text": "/today"}},
+                    flakyHandler,
+                )
+            )
+        assert asyncio.run(
+            adapter.processUpdate(
+                {"update_id": 13, "message": {"from": {"id": 100000001}, "chat": {"id": 100000001}, "text": "/today"}},
+                flakyHandler,
+            )
+        ) is True
+        assert attempts[0] == 2
+
+
+def testApprovalHandlerWithPollCallbacksResolvesEndToEnd() -> None:
+    approvalIds: list[str] = []
+
+    def fakePost(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if url.endswith("/sendMessage"):
+            cbData = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            approvalIds.append(cbData.split(":", 1)[1])
+            return {"ok": True}
+        if url.endswith("/getUpdates"):
+            return {
+                "ok": True,
+                "result": [
+                    {
+                        "update_id": 55,
+                        "callback_query": {
+                            "id": "cb-55",
+                            "from": {"id": 100000001},
+                            "message": {"chat": {"id": 100000001}},
+                            "data": f"approve:{approvalIds[-1]}",
+                        },
+                    }
+                ],
+            }
+        return {"ok": True}
+
+    adapter = TelegramAdapter(
+        botToken="111222333:FakeBotTokenForTestsOnly1234567890",
+        allowedUserId="100000001",
+        apiPost=fakePost,
+    )
+    handler = adapter.createApprovalHandler(chatId="100000001", timeoutSec=2.0, pollCallbacks=True)
+    assert handler("runFixedAction", {"action": "git_diff_stat"}) is True
 
 
 def testBoundApprovalRegistryRejectsInvalidActionAndArgsMismatch() -> None:

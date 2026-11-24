@@ -104,6 +104,15 @@ def testAtomicReservationBlocksConcurrentCapBypassAndReleasesOnError(tmp_path: P
             cachedTokens=0,
             outputTokens=500,
         )
+        # Double-settle on already-SETTLED reservation must fail
+        with pytest.raises(ValueError, match="not active in RESERVED state"):
+            guard.settleReservation(
+                r3,
+                model="deepseek/deepseek-v4.1-flash-eco",
+                inputTokens=100,
+                cachedTokens=0,
+                outputTokens=100,
+            )
 
 
 def testDailyCapAndMonthlySoftThrottleAndHardCircuitBreaker(tmp_path: Path) -> None:

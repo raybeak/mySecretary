@@ -624,8 +624,16 @@ class MemoryStore:
                 self._conn.execute("ROLLBACK;")
                 raise
 
-    def tryClaimUpdateId(self, updateId: int, now: datetime | None = None) -> bool:
-        """Atomically claim a Telegram update_id to prevent duplicate replay."""
+    def isUpdateProcessed(self, updateId: int) -> bool:
+        """Return True if updateId has already completed processing."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM processedUpdates WHERE updateId = ?", (updateId,)
+            ).fetchone()
+            return row is not None
+
+    def markUpdateProcessed(self, updateId: int, now: datetime | None = None) -> bool:
+        """Record a successfully processed Telegram update_id idempotently."""
         ts = _utcNowIso(now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
@@ -662,6 +670,26 @@ class MemoryStore:
                 )
                 self._conn.execute("COMMIT;")
                 return cur.rowcount == 1
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def releaseBriefingSlot(
+        self,
+        *,
+        runDate: str,
+        profileName: str,
+        kind: str = "morning_briefing",
+    ) -> None:
+        """Release a claimed briefing slot if generation or delivery failed."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    "DELETE FROM briefingRuns WHERE runDate = ? AND profileName = ? AND kind = ?",
+                    (runDate, profileName, kind),
+                )
+                self._conn.execute("COMMIT;")
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise

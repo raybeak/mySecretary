@@ -162,7 +162,10 @@ def _cmdRunSpoke(
             botToken=cfg.telegramBotToken,
             allowedUserId=cfg.allowedTelegramUserId,
         )
-        approvalHandler = tg.createApprovalHandler(chatId=cfg.allowedTelegramUserId)
+        approvalHandler = tg.createApprovalHandler(
+            chatId=cfg.allowedTelegramUserId,
+            pollCallbacks=True,
+        )
 
     engine = SpokePolicyEngine(
         profile=profile,

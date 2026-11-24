@@ -66,12 +66,22 @@ class OpenGatewayAdapter:
         systemPrompt: str = "",
         maxTokens: int = 800,
     ) -> ModelResponse:
-        """Invoke OpenGateway /chat/completions atomically reserving budget first."""
+        """Invoke OpenGateway /chat/completions atomically reserving worst-case cost first."""
+        worstInputTokens = max(256, len(systemPrompt) + len(prompt))
+        worstCaseCost = max(
+            self._reservationHeadroomUsd,
+            self.budgetGuard.estimateCostUsd(
+                model,
+                inputTokens=worstInputTokens,
+                cachedTokens=0,
+                outputTokens=maxTokens,
+            ),
+        )
         decision, reservationId = self.budgetGuard.reserveAndCheck(
             ModelTier.L1_OPENGATEWAY,
             model,
             provider="opengateway",
-            maxEstimatedCostUsd=self._reservationHeadroomUsd,
+            maxEstimatedCostUsd=worstCaseCost,
         )
         if not decision.allowed:
             raise BudgetBlockedError(decision.reason)

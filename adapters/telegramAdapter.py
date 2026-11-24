@@ -281,9 +281,50 @@ class TelegramAdapter(ChatPort):
         self._apiPost(self._endpoint("sendMessage"), payload, 15.0)
 
     def createApprovalHandler(
-        self, *, chatId: str, timeoutSec: float = 60.0
+        self,
+        *,
+        chatId: str,
+        timeoutSec: float = 60.0,
+        pollCallbacks: bool = False,
     ) -> Callable[[str, dict[str, Any]], bool]:
         """Build a bound T2 approval callback for SpokePolicyEngine."""
+
+        def _pollCallbacksOnce() -> None:
+            resp = self._apiPost(
+                self._endpoint("getUpdates"),
+                {"offset": self._offset, "timeout": 2, "allowed_updates": ["callback_query"]},
+                5.0,
+            )
+            for upd in resp.get("result", []):
+                updId = int(upd.get("update_id", 0))
+                cb = upd.get("callback_query")
+                if isinstance(cb, dict):
+                    fromUser = cb.get("from") or {}
+                    uid = fromUser.get("id")
+                    cbChatId = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                    if self.isAuthorizedUser(uid) and (
+                        cbChatId is None or self.isAuthorizedUser(cbChatId)
+                    ):
+                        data = str(cb.get("data", ""))
+                        if ":" in data:
+                            action, targetId = data.split(":", 1)
+                            self.approvals.resolve(
+                                targetId,
+                                action,
+                                actorUserId=str(uid),
+                                actorChatId=str(cbChatId) if cbChatId is not None else "",
+                            )
+                        cbId = cb.get("id")
+                        if cbId:
+                            self._apiPost(
+                                self._endpoint("answerCallbackQuery"),
+                                {"callback_query_id": cbId},
+                                5.0,
+                            )
+                if updId >= self._offset:
+                    self._offset = updId + 1
+                    if self.memoryStore is not None:
+                        self.memoryStore.setBotState("telegram_offset", str(self._offset))
 
         def _requestApproval(toolName: str, args: dict[str, Any]) -> bool:
             approvalId = secrets.token_urlsafe(12)
@@ -312,13 +353,40 @@ class TelegramAdapter(ChatPort):
                 },
                 15.0,
             )
-            return self.approvals.waitForDecision(
-                approvalId,
-                expectedToolName=toolName,
-                expectedArgs=args,
-                expectedUserId=self.allowedUserId,
-                timeoutSec=timeoutSec,
-            )
+            if not pollCallbacks:
+                return self.approvals.waitForDecision(
+                    approvalId,
+                    expectedToolName=toolName,
+                    expectedArgs=args,
+                    expectedUserId=self.allowedUserId,
+                    timeoutSec=timeoutSec,
+                )
+
+            deadline = time.monotonic() + timeoutSec
+            while time.monotonic() < deadline:
+                try:
+                    _pollCallbacksOnce()
+                except Exception as exc:
+                    logger.warning(
+                        "Approval callback poll error: %s",
+                        redactSecrets(str(exc), extraSecrets=(self._botToken,)),
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if self.approvals.waitForDecision(
+                    approvalId,
+                    expectedToolName=toolName,
+                    expectedArgs=args,
+                    expectedUserId=self.allowedUserId,
+                    timeoutSec=min(0.2, remaining),
+                ):
+                    return True
+                # If already resolved False (denied), _pending no longer has approvalId.
+                with self.approvals._lock:
+                    if approvalId not in self.approvals._pending:
+                        return False
+            return False
 
         return _requestApproval
 
@@ -327,10 +395,10 @@ class TelegramAdapter(ChatPort):
         update: dict[str, Any],
         onMessage: Callable[[IncomingMessage], Awaitable[None]],
     ) -> bool:
-        """Process one Telegram Update idempotently; drops unauthorized users silently."""
+        """Process one Telegram Update idempotently; marks processed ONLY on completion."""
         updId = update.get("update_id")
         if isinstance(updId, int) and self.memoryStore is not None:
-            if not self.memoryStore.tryClaimUpdateId(updId):
+            if self.memoryStore.isUpdateProcessed(updId):
                 return False
 
         if "callback_query" in update:
@@ -340,9 +408,13 @@ class TelegramAdapter(ChatPort):
             cbChatId = ((cb.get("message") or {}).get("chat") or {}).get("id")
             if not self.isAuthorizedUser(uid):
                 logger.warning("Dropped unauthorized Telegram callback_query")
+                if isinstance(updId, int) and self.memoryStore is not None:
+                    self.memoryStore.markUpdateProcessed(updId)
                 return False
             if cbChatId is not None and not self.isAuthorizedUser(cbChatId):
                 logger.warning("Dropped Telegram callback_query from unauthorized chat")
+                if isinstance(updId, int) and self.memoryStore is not None:
+                    self.memoryStore.markUpdateProcessed(updId)
                 return False
 
             data = str(cb.get("data", ""))
@@ -361,6 +433,8 @@ class TelegramAdapter(ChatPort):
                     {"callback_query_id": cbId},
                     10.0,
                 )
+            if isinstance(updId, int) and self.memoryStore is not None:
+                self.memoryStore.markUpdateProcessed(updId)
             return True
 
         msg = update.get("message")
@@ -373,12 +447,16 @@ class TelegramAdapter(ChatPort):
         chatId = chat.get("id")
         if not self.isAuthorizedUser(uid) or not self.isAuthorizedUser(chatId):
             logger.warning("Dropped unauthorized Telegram message")
+            if isinstance(updId, int) and self.memoryStore is not None:
+                self.memoryStore.markUpdateProcessed(updId)
             return False
 
         text = str(msg.get("text") or msg.get("caption") or "").strip()
         voice = msg.get("voice") or {}
         voiceFileId = str(voice.get("file_id", "")).strip() or None
         if not text and not voiceFileId:
+            if isinstance(updId, int) and self.memoryStore is not None:
+                self.memoryStore.markUpdateProcessed(updId)
             return False
 
         incoming = IncomingMessage(
@@ -389,6 +467,8 @@ class TelegramAdapter(ChatPort):
             metadata={"messageId": str(msg.get("message_id", ""))},
         )
         await onMessage(incoming)
+        if isinstance(updId, int) and self.memoryStore is not None:
+            self.memoryStore.markUpdateProcessed(updId)
         return True
 
     def stop(self) -> None:
@@ -399,7 +479,7 @@ class TelegramAdapter(ChatPort):
         self,
         onMessage: Callable[[IncomingMessage], Awaitable[None]],
     ) -> None:
-        """Poll Telegram getUpdates resiliently with bounded backoff and offset persistence."""
+        """Poll Telegram getUpdates resiliently; never advances offset past failed updates."""
         backoffSec = 1.0
         while not self._stopEvent.is_set():
             try:
@@ -425,6 +505,9 @@ class TelegramAdapter(ChatPort):
                         updId,
                         redactSecrets(str(exc), extraSecrets=(self._botToken,)),
                     )
+                    await asyncio.sleep(backoffSec)
+                    backoffSec = min(backoffSec * 2.0, 30.0)
+                    break
                 if updId >= self._offset:
                     self._offset = updId + 1
                     if self.memoryStore is not None:

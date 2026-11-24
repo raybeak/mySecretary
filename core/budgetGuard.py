@@ -329,7 +329,7 @@ class BudgetGuard:
         cachedTokens: int = 0,
         outputTokens: int = 0,
     ) -> float:
-        """Finalize a RESERVED entry with exact token counts and USD cost."""
+        """Finalize an active RESERVED entry with exact token counts and USD cost."""
         inTok, cacheTok, outTok = validateTokenCounts(inputTokens, cachedTokens, outputTokens)
         actualCost = self.estimateCostUsd(
             model,
@@ -340,18 +340,26 @@ class BudgetGuard:
         with self.store._lock:
             self.store._conn.execute("BEGIN IMMEDIATE;")
             try:
-                self.store._conn.execute(
+                cur = self.store._conn.execute(
                     """
                     UPDATE tokenLedger
                     SET inputTokens = ?, cachedTokens = ?, outputTokens = ?,
                         costUsd = ?, status = 'SETTLED', note = ''
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'RESERVED'
                     """,
                     (inTok, cacheTok, outTok, actualCost, reservationId),
                 )
+                if cur.rowcount != 1:
+                    self.store._conn.execute("ROLLBACK;")
+                    raise ValueError(
+                        f"Reservation {reservationId} is not active in RESERVED state"
+                    )
                 self.store._conn.execute("COMMIT;")
             except Exception:
-                self.store._conn.execute("ROLLBACK;")
+                try:
+                    self.store._conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
                 raise
         return actualCost
 

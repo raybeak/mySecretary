@@ -148,3 +148,76 @@ def testProactiveBriefingSoftThrottleDowngradesToL0AndSuppressesQuietHours(tmp_p
         alert = asyncio.run(scheduler.checkUpcomingConflicts("100000001", morningUtc))
         assert alert.sent is True
         assert "Schedule Conflict Alert:" in alert.text
+
+
+def testBriefingFailureReleasesSlotForRetry(tmp_path: Path) -> None:
+    import pytest
+
+    class _FlakyChat:
+        def __init__(self) -> None:
+            self.fail = True
+            self.sent: list[str] = []
+
+        async def sendMessage(self, message: Any) -> None:
+            if self.fail:
+                raise RuntimeError("telegram temporary 502")
+            self.sent.append(message.text)
+
+        async def startPolling(self, onMessage: Any) -> None:
+            return None
+
+    class _EmptySchedule:
+        async def listEvents(self, startAt: datetime, endAt: datetime) -> list[ScheduleEvent]:
+            return []
+
+        async def createEvent(self, event: ScheduleEvent) -> ScheduleEvent:
+            return event
+
+        async def detectConflicts(self, startAt: datetime, endAt: datetime) -> list[ScheduleEvent]:
+            return []
+
+        async def listTasks(self, includeCompleted: bool = False) -> list[TaskItem]:
+            return []
+
+        async def createTask(self, task: TaskItem) -> TaskItem:
+            return task
+
+        async def completeTask(self, externalId: str) -> TaskItem:
+            return TaskItem(externalId=externalId, title="x", completed=True)
+
+    class _NoModel:
+        async def generate(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            raise AssertionError("Should not run")
+
+    personal = loadProfileByName(PROFILES_DIR, "personal")
+    morningUtc = datetime(2026, 11, 24, 23, 0, tzinfo=timezone.utc)
+    chat = _FlakyChat()
+    with MemoryStore(tmp_path / "retry.db") as store:
+        store.initSchema()
+        guard = BudgetGuard(store)
+        # Push over $10 so deterministic L0 briefing is used
+        store.recordTokenUsage(
+            provider="opengateway",
+            model="deepseek/deepseek-v4.1-flash-eco",
+            tier=ModelTier.L1_OPENGATEWAY,
+            inputTokens=0,
+            cachedTokens=0,
+            outputTokens=0,
+            costUsd=10.50,
+            recordedAt=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        sched = ProactiveScheduler(
+            profile=personal,
+            scheduleService=CompositeScheduleService(_EmptySchedule(), store=store),
+            memoryStore=store,
+            budgetGuard=guard,
+            modelRouter=_NoModel(),
+            chatPort=chat,
+        )
+        with pytest.raises(RuntimeError, match="502"):
+            asyncio.run(sched.runBriefingTick("100000001", morningUtc))
+
+        chat.fail = False
+        retryRes = asyncio.run(sched.runBriefingTick("100000001", morningUtc))
+        assert retryRes.sent is True
+        assert len(chat.sent) == 1
