@@ -28,6 +28,7 @@ from adapters.telegramAdapter import SecretaryBotHandler, TelegramAdapter
 from core.budgetGuard import BudgetGuard
 from core.memoryStore import MemoryStore
 from core.profileLoader import loadProfileByName, validateAllProfiles
+from core.promptLoader import loadAgentsMd, resolveAgentsMdPaths
 from core.secretConfig import auditEnvKeys, loadSecretConfigFromEnv
 from ports.schedulePort import ScheduleEvent, TaskItem
 
@@ -61,6 +62,10 @@ def _cmdDoctor(profilesDir: Path) -> int:
 
     profiles = validateAllProfiles(profilesDir)
     print(f"profiles valid: {len(profiles)}")
+
+    agentsPaths = resolveAgentsMdPaths()
+    agentsText = loadAgentsMd()
+    print(f"agents.md loaded: {len(agentsPaths)} file(s), {len(agentsText)} chars")
 
     audit = auditEnvKeys()
     print(f"env present keys: {', '.join(audit['present']) or 'none'}")

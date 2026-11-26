@@ -25,6 +25,7 @@ from adapters.openGatewayAdapter import BudgetBlockedError
 from core.budgetGuard import BudgetGuard
 from core.memoryStore import MemoryStore
 from core.models import EnvProfile, ModelTier
+from core.promptLoader import buildSecretarySystemPrompt
 from ports.chatPort import ChatPort, IncomingMessage, OutgoingMessage
 from ports.modelPort import ModelPort
 from ports.schedulePort import SchedulePort, TaskItem
@@ -526,6 +527,7 @@ class SecretaryBotHandler:
         budgetGuard: BudgetGuard,
         modelPort: ModelPort,
         profile: EnvProfile,
+        systemPrompt: str | None = None,
     ) -> None:
         self.chatPort = chatPort
         self.schedulePort = schedulePort
@@ -533,6 +535,11 @@ class SecretaryBotHandler:
         self.budgetGuard = budgetGuard
         self.modelPort = modelPort
         self.profile = profile
+        self.systemPrompt = (
+            systemPrompt
+            if systemPrompt is not None
+            else buildSecretarySystemPrompt(profile)
+        )
 
     async def handleMessage(self, incoming: IncomingMessage) -> None:
         """Handle an authorized user message and reply via ChatPort."""
@@ -677,7 +684,7 @@ class SecretaryBotHandler:
                 promptText,
                 tier=ModelTier.L1_OPENGATEWAY,
                 model=self.profile.l1Model,
-                systemPrompt="You are Beak's concise cross-device personal secretary.",
+                systemPrompt=self.systemPrompt,
             )
             self.memoryStore.addEpisode(
                 device="hub",

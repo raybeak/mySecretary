@@ -20,6 +20,12 @@ from core.profileLoader import (
     loadProfileByName,
     validateAllProfiles,
 )
+from core.promptLoader import (
+    buildBriefingSystemPrompt,
+    buildSecretarySystemPrompt,
+    loadAgentsMd,
+    resolveAgentsMdPaths,
+)
 from core.secretConfig import SecretConfig, auditEnvKeys, loadSecretConfigFromEnv
 
 __all__ = [
@@ -38,10 +44,14 @@ __all__ = [
     "SemanticFact",
     "TokenUsageRecord",
     "auditEnvKeys",
+    "buildBriefingSystemPrompt",
+    "buildSecretarySystemPrompt",
     "isToolAllowed",
+    "loadAgentsMd",
     "loadProfile",
     "loadProfileByName",
     "loadSecretConfigFromEnv",
     "parsePolicyTier",
+    "resolveAgentsMdPaths",
     "validateAllProfiles",
 ]

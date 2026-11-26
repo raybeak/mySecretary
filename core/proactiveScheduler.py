@@ -11,6 +11,7 @@ from adapters.openGatewayAdapter import BudgetBlockedError
 from core.budgetGuard import BudgetGuard
 from core.memoryStore import MemoryStore
 from core.models import EnvProfile, ModelTier
+from core.promptLoader import buildBriefingSystemPrompt
 from ports.chatPort import ChatPort, OutgoingMessage
 from ports.modelPort import ModelPort
 from ports.schedulePort import ScheduleEvent, TaskItem
@@ -107,6 +108,7 @@ class ProactiveScheduler:
         budgetGuard: BudgetGuard,
         modelRouter: ModelPort,
         chatPort: ChatPort,
+        briefingSystemPrompt: str | None = None,
     ) -> None:
         self.profile = profile
         self.scheduleService = scheduleService
@@ -114,6 +116,11 @@ class ProactiveScheduler:
         self.budgetGuard = budgetGuard
         self.modelRouter = modelRouter
         self.chatPort = chatPort
+        self.briefingSystemPrompt = (
+            briefingSystemPrompt
+            if briefingSystemPrompt is not None
+            else buildBriefingSystemPrompt(profile)
+        )
 
     async def buildMorningBriefing(self, nowUtc: datetime) -> tuple[str, bool]:
         """Build morning briefing, automatically downgrading to L0 at soft throttle."""
@@ -144,7 +151,7 @@ class ProactiveScheduler:
                 f"Summarize concisely in <=4 bullet points for today:\n{l0Text}",
                 tier=ModelTier.L1_OPENGATEWAY,
                 model=self.profile.l1Model,
-                systemPrompt="Format a crisp proactive secretary briefing. Keep exact times.",
+                systemPrompt=self.briefingSystemPrompt,
             )
             if resp.text.strip():
                 return resp.text.strip(), True
