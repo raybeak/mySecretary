@@ -192,12 +192,17 @@ def _cmdRunSpoke(
     return 0
 
 
-def _cmdRunBot(profilesDir: Path, profileName: str, dbPath: Path) -> int:
+def _cmdRunBot(profilesDir: Path, profileName: str, dbPath: Path, disableAgyCli: bool = False) -> int:
     cfg = loadSecretConfigFromEnv()
     if not cfg.telegramBotToken or not cfg.allowedTelegramUserId or not cfg.openGatewayApiKey:
         raise RuntimeError("Missing Telegram or OpenGateway secrets; launch via `envrun`.")
     profile = loadProfileByName(profilesDir, profileName)
     sched = _buildGoogleSchedule()
+    agyDisabled = disableAgyCli or os.environ.get("MYSECRETARY_DISABLE_AGY_CLI", "").strip() in {
+        "1",
+        "true",
+        "yes",
+    }
     with MemoryStore(dbPath) as store:
         store.initSchema()
         guard = BudgetGuard(store)
@@ -206,7 +211,7 @@ def _cmdRunBot(profilesDir: Path, profileName: str, dbPath: Path) -> int:
             budgetGuard=guard,
             baseUrl=cfg.openGatewayBaseUrl,
         )
-        agy = AgyCliAdapter(budgetGuard=guard)
+        agy = None if agyDisabled else AgyCliAdapter(budgetGuard=guard)
         router = ModelRouter(budgetGuard=guard, openGateway=ogw, agyCli=agy)
         chat = TelegramAdapter(
             botToken=cfg.telegramBotToken,
@@ -269,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     botParser.add_argument("--dir", type=Path, default=Path("profiles"))
     botParser.add_argument("--profile", default="personal")
     botParser.add_argument("--db", type=Path, default=Path("data/secretary.db"))
+    botParser.add_argument("--no-agy-cli", action="store_true", help="Disable local agy CLI (Split-Plane Cloud Hub)")
 
     args = parser.parse_args(argv)
     if args.command == "init-db":
@@ -292,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
             args.dir, args.profile, args.port, args.allow_loopback_test, args.enable_telegram_t2
         )
     if args.command == "run-bot":
-        return _cmdRunBot(args.dir, args.profile, args.db)
+        return _cmdRunBot(args.dir, args.profile, args.db, args.no_agy_cli)
     return 2
 
 

@@ -1,0 +1,13 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+.env
+.env.*
+*token*.json
+data
+backups
+*.db
+*.db-*
+*.sqlite*

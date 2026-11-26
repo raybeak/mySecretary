@@ -1,0 +1,30 @@
+# Multi-arch (linux/amd64, linux/arm64) Split-Plane Cloud Hub (COA 5C)
+# Targets Rocky Linux 8.10 (rootless Podman) and future Oracle Cloud A1 (ARM64).
+FROM docker.io/library/python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MYSECRETARY_ROLE=cloud-hub \
+    MYSECRETARY_DISABLE_AGY_CLI=1 \
+    MYSECRETARY_AGENTS_MD=/config/AGENTS.md
+
+RUN groupadd --gid 1000 secretary \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin secretary \
+    && mkdir -p /app /data /config \
+    && chown -R secretary:secretary /app /data /config \
+    && chmod 700 /data
+
+WORKDIR /app
+
+COPY --chown=secretary:secretary pyproject.toml uv.lock .python-version ./
+COPY --chown=secretary:secretary core ./core
+COPY --chown=secretary:secretary ports ./ports
+COPY --chown=secretary:secretary adapters ./adapters
+COPY --chown=secretary:secretary profiles ./profiles
+
+USER secretary
+
+VOLUME ["/data", "/config"]
+
+ENTRYPOINT ["python3", "-m", "core.cli"]
+CMD ["run-bot", "--profile", "personal", "--db", "/data/secretary.db"]

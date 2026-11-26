@@ -676,6 +676,8 @@ class SecretaryBotHandler:
                 replyDeep = resp.text
             except AgyCliError:
                 replyDeep = "agy CLI execution failed; check host logs."
+            except RuntimeError:
+                replyDeep = "L2 (/deep) is disabled on this Cloud Hub (COA 5C). Use local Laptop/Desktop agy CLI or L1 chat."
             await self.chatPort.sendMessage(OutgoingMessage(chatId=incoming.chatId, text=replyDeep))
             return
 
