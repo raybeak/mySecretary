@@ -35,7 +35,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$DB_PATH" "$TMP_SNAP" <<'PY'
+PY_BIN="$(command -v python3.12 || command -v python3)"
+"$PY_BIN" - "$DB_PATH" "$TMP_SNAP" <<'PY'
 import sqlite3, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 src = sqlite3.connect(src_path)
@@ -79,7 +80,7 @@ if (( ${#GPG_ARGS[@]} == 0 )); then
     exit 1
 fi
 
-gpg --yes --encrypt --armor "${GPG_ARGS[@]}" -o "$OUT_FILE" "$TMP_SNAP"
+gpg --batch --yes --trust-model always --encrypt --armor "${GPG_ARGS[@]}" -o "$OUT_FILE" "$TMP_SNAP"
 chmod 600 "$OUT_FILE"
 echo "backupDb: created $OUT_FILE"
 
