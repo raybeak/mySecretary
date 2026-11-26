@@ -21,7 +21,7 @@ from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from adapters.agyCliAdapter import AgyCliError
-from adapters.openGatewayAdapter import BudgetBlockedError
+from adapters.openGatewayAdapter import BudgetBlockedError, OpenGatewayError
 from core.budgetGuard import BudgetGuard
 from core.memoryStore import MemoryStore
 from core.models import EnvProfile, ModelTier
@@ -697,5 +697,7 @@ class SecretaryBotHandler:
             replyText = resp.text
         except BudgetBlockedError:
             replyText = "Budget limit reached. Use L0 commands (/today, /tasks, /add, /done, /budget) or /deep."
+        except OpenGatewayError:
+            replyText = "OpenGateway upstream request failed; check host logs or use L0 commands (/today, /tasks, /budget)."
 
         await self.chatPort.sendMessage(OutgoingMessage(chatId=incoming.chatId, text=replyText))

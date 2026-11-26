@@ -31,3 +31,15 @@ def testDesktopOAuthAliasMappingAndZeroValueAudit() -> None:
     assert sentinelToken not in serialized
     assert sentinelClientSecret not in serialized
     assert "sk-ogw-secret" not in serialized
+
+
+def testPodmanEnvFileQuotedValuesAreStripped() -> None:
+    quotedEnv = {
+        "OPENGATEWAY_API_KEY": '"sk-quoted-ogw-key"',
+        "GOOGLE_OAUTH_DESKTOP_AI_ID": "'quoted-client-id'",
+        "GOOGLE_OAUTH_DESKTOP_AI_ID_PASSWRD": '"quoted-client-secret"',
+    }
+    cfg = loadSecretConfigFromEnv(quotedEnv)
+    assert cfg.openGatewayApiKey == "sk-quoted-ogw-key"
+    assert cfg.googleOAuthClientId == "quoted-client-id"
+    assert cfg.googleOAuthClientSecret == "quoted-client-secret"

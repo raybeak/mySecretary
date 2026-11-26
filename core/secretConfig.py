@@ -43,6 +43,8 @@ class SecretConfig:
 def _firstNonEmpty(env: Mapping[str, str], *keys: str) -> str | None:
     for key in keys:
         val = env.get(key, "").strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1].strip()
         if val:
             return val
     return None
