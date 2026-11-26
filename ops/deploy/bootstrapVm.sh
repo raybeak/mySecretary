@@ -60,14 +60,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStartPre=/bin/bash -c 'umask 077 && gpg --quiet --decrypt "%h/.local/share/mySecretary/config/.env.gpg" > "/run/user/%U/mySecretary.env" && chmod 600 "/run/user/%U/mySecretary.env"'
-ExecStart=/usr/bin/podman run --rm --name mySecretaryHub \
+ExecStart=/usr/bin/podman run --rm --replace --name mySecretaryHub \
+    --userns=keep-id:uid=1000,gid=1000 \
     --memory=250m \
     --read-only \
     --security-opt=no-new-privileges:true \
     --cap-drop=ALL \
     --env-file=/run/user/%U/mySecretary.env \
-    -v %h/.local/share/mySecretary/data:/data:Z \
-    -v %h/.local/share/mySecretary/config:/config:ro,Z \
+    -v %h/.local/share/mySecretary/data:/data \
+    -v %h/.local/share/mySecretary/config:/config:ro \
     localhost/mysecretary-hub:latest
 ExecStop=/usr/bin/podman stop -t 10 mySecretaryHub
 ExecStopPost=/bin/bash -c 'shred -u "/run/user/%U/mySecretary.env" 2>/dev/null || rm -f "/run/user/%U/mySecretary.env"'
